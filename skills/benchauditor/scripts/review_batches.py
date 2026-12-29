@@ -42,6 +42,8 @@ def merge(root, args):
         raise ValueError("Batch scopes must cover the frozen list exactly once, in order")
     tasks, notes, candidates, run_facts = {}, {}, {}, {}
     modes, sources, methods, boundaries = set(), [], [], []
+    harness_by_id = {}
+    modalities = set()
     identity = None
     for part, chunk in zip(parts, chunks):
         args.audit_json = part / "audit.json"
@@ -59,7 +61,8 @@ def merge(root, args):
         rf_path = part / "run_facts.json"
         if rf_path.exists():
             part_rf = read(rf_path)
-            if not isinstance(part_rf, dict) or not set(part_rf) <= set(chunk):
+            part_keys = set(part_rf) - {"_meta"} if isinstance(part_rf, dict) else set()
+            if not isinstance(part_rf, dict) or not part_keys <= set(chunk):
                 raise ValueError(f"{part}: invalid run_facts.json for assigned tasks")
             run_facts.update(part_rf)
         candidates.update(read(part / "candidates.json"))
@@ -68,6 +71,11 @@ def merge(root, args):
             raise ValueError(f"{part}: missing or inconsistent benchmark or version")
         identity = key
         modes.add(audit["scope_mode"])
+        if audit.get("modality"):
+            modalities.add(str(audit["modality"]).strip())
+        for hf in audit.get("systemic_harness_findings") or []:
+            if isinstance(hf, dict) and isinstance(hf.get("id"), str):
+                harness_by_id.setdefault(hf["id"].strip(), hf)
         for name, output in [("trace_sources", sources), ("boundaries", boundaries)]:
             values = audit.get(name, [])
             if isinstance(values, str):
@@ -89,6 +97,12 @@ def merge(root, args):
                   scope_mode=next(iter(modes)) if len(modes) == 1 else "Mixed",
                   trace_sources=sources, boundaries=boundaries,
                   counter_review_method=" / ".join(methods), tasks=[tasks[i] for i in ids])
+    if len(modalities) == 1:
+        merged["modality"] = next(iter(modalities))
+    elif len(modalities) > 1:
+        merged["modality"] = "multimodal"
+    if harness_by_id:
+        merged["systemic_harness_findings"] = list(harness_by_id.values())
     save(root / "candidates.json", candidates)
     if notes:
         save(root / "score_notes.json", notes)

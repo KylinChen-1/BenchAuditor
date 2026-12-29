@@ -31,3 +31,8 @@ Use these checks in Stage 3 to distinguish grading defects from harmless differe
   - `pass-verified`: a matching passing/full-score run (model or oracle/reference) was checked;
   - `continuous-scored`: a continuous/partial-credit task with no binary pass gate has verified, recomputable non-degenerate graded runs;
   - `fail-only-verified`: a binary/all-gates task with no passing run satisfies all four guards (real grader execution, complete per-gate receipt & untruncated submission, zero unrefuted timeout/solvability or unexercised-branch mismatch risk, and deterministic attribution of every failure to genuine solver error in `run_facts.json`).
+
+## 5. Multimodal & Video False-Positive Guards
+- **Never confirm `C1` without inspecting original HD media**: do not mark a visual/video ground-truth answer wrong based on model traces, captions, subtitles, or sparse low-res frames; verify the original HD frame(s) or video segment first, or cap at `Doubtful / Unverified`.
+- **Check temporal sampling before blaming the solver or the answer key**: verify `input_observability` (`evidence_timestamp_sec`, `sampled_frame_range_sec`, `evidence_in_sampled_input`, `min_fps_required`) to distinguish `Refused / C5` (official sampling misses evidence), `Doubtful / C5` (high-fps sensitivity), and `Doubtful / Unverified` (unverified low-res/low-fps).
+- **Decouple harness regex/reasoning-field bugs from intrinsic task defects**: evaluate models with aligned inputs and a unified strict answer extractor (recording `raw_content` and `raw_reasoning` separately), placing static harness bugs in `systemic_harness_findings` rather than mislabeling clean tasks as `Refused`. See [multimodal rules](multimodal-rules.md).

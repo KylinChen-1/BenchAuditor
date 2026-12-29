@@ -23,8 +23,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import math
 from validation import (
     check_receipt,
+    classify_trace_role,
+    has_evidence_citation,
+    is_control_path,
+    parse_media_ref,
     parse_ref_lines,
     parse_stage_json,
     reference_file,
@@ -56,6 +61,14 @@ VALID_EVIDENCE_BASES = ("pass-verified", "continuous-scored", "fail-only-verifie
 VALID_CATEGORIES = ("None", "C1", "C2", "C3", "C4", "C5", "Unverified")
 VALID_SCOPE_MODES = ("trace-backed", "source-only", "mixed")
 VALID_FINDING_STATUSES = ("confirmed", "unresolved", "dismissed")
+VALID_HARNESS_SEVERITIES = ("low", "medium", "high", "critical")
+VALID_OBSERVABILITY_STATUSES = (
+    "observable",
+    "missed_by_default_sampling",
+    "requires_high_fps",
+    "low_res_or_low_fps_unverified",
+)
+VALID_MODALITIES = ("text", "code", "image", "video", "audio", "multimodal")
 
 
 def _strip_md(s: str) -> str:
@@ -120,6 +133,203 @@ def _extract_row_category(row: list[str]) -> str | None:
     return None
 
 
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _validate_input_observability(obs: Any, label: str) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(obs, dict):
+        return [f"{label}: `input_observability` must be a JSON object"]
+
+    ev_ts = obs.get("evidence_timestamp_sec")
+    ev_start: float | None = None
+    ev_end: float | None = None
+    if _is_finite_num(ev_ts) and float(ev_ts) >= 0:
+        ev_start = ev_end = float(ev_ts)
+    elif isinstance(ev_ts, list) and len(ev_ts) == 2 and all(_is_finite_num(x) and float(x) >= 0 for x in ev_ts):
+        ev_start, ev_end = float(ev_ts[0]), float(ev_ts[1])
+        if ev_end < ev_start:
+            errors.append(f"{label}: `evidence_timestamp_sec` end ({ev_end}) < start ({ev_start})")
+    elif ev_ts is not None:
+        errors.append(f"{label}: `evidence_timestamp_sec` must be a non-negative number or [start, end]")
+
+    rng = obs.get("sampled_frame_range_sec")
+    rng_start: float | None = None
+    rng_end: float | None = None
+    if not (isinstance(rng, list) and len(rng) == 2 and all(_is_finite_num(x) and float(x) >= 0 for x in rng)):
+        errors.append(f"{label}: `sampled_frame_range_sec` must be [start_sec, end_sec] with non-negative finite numbers")
+    else:
+        rng_start, rng_end = float(rng[0]), float(rng[1])
+        if rng_end < rng_start:
+            errors.append(f"{label}: `sampled_frame_range_sec` end ({rng_end}) < start ({rng_start})")
+
+    in_sampled = obs.get("evidence_in_sampled_input")
+    if not isinstance(in_sampled, bool):
+        errors.append(f"{label}: `evidence_in_sampled_input` must be a boolean")
+
+    min_fps = obs.get("min_fps_required")
+    if min_fps is not None and (not _is_finite_num(min_fps) or float(min_fps) <= 0):
+        errors.append(f"{label}: `min_fps_required` must be a positive finite number")
+
+    sampled_fps = obs.get("sampled_fps")
+    if sampled_fps is not None and (not _is_finite_num(sampled_fps) or float(sampled_fps) <= 0):
+        errors.append(f"{label}: `sampled_fps` must be a positive finite number")
+
+    obs_status = obs.get("observability_status")
+    if obs_status is not None and str(obs_status).strip() not in VALID_OBSERVABILITY_STATUSES:
+        errors.append(
+            f"{label}: invalid `observability_status` {obs_status!r} "
+            f"(expected one of {VALID_OBSERVABILITY_STATUSES})"
+        )
+
+    if (
+        isinstance(in_sampled, bool)
+        and in_sampled is True
+        and ev_start is not None
+        and ev_end is not None
+        and rng_start is not None
+        and rng_end is not None
+        and (ev_end < rng_start - 1e-6 or ev_start > rng_end + 1e-6)
+    ):
+        errors.append(
+            f"{label}: `evidence_in_sampled_input` is true but evidence_timestamp_sec "
+            f"[{ev_start}, {ev_end}] lies outside sampled_frame_range_sec [{rng_start}, {rng_end}]"
+        )
+    return errors
+
+
+def _validate_input_alignment(align: Any, label: str) -> list[str]:
+    errors: list[str] = []
+    if not isinstance(align, dict):
+        return [f"{label}: `input_alignment` must be a JSON object"]
+    dur = align.get("video_duration_sec")
+    if not _is_finite_num(dur) or float(dur) <= 0:
+        errors.append(f"{label}: `input_alignment.video_duration_sec` must be a positive finite number")
+    ts = align.get("frame_timestamps_sec")
+    if not isinstance(ts, list) or not ts or not all(_is_finite_num(x) and float(x) >= 0 for x in ts):
+        errors.append(f"{label}: `input_alignment.frame_timestamps_sec` must be a non-empty list of non-negative numbers")
+    else:
+        floats = [float(x) for x in ts]
+        if any(floats[i] > floats[i + 1] + 1e-9 for i in range(len(floats) - 1)):
+            errors.append(f"{label}: `input_alignment.frame_timestamps_sec` must be monotonically non-decreasing")
+        if _is_finite_num(dur) and float(dur) > 0 and max(floats) > float(dur) + 0.5:
+            errors.append(f"{label}: `input_alignment.frame_timestamps_sec` exceeds video_duration_sec ({dur})")
+    res = align.get("resolution")
+    valid_res = (
+        (isinstance(res, str) and bool(re.fullmatch(r"\d{2,5}x\d{2,5}", res.strip(), re.I)))
+        or (isinstance(res, list) and len(res) == 2 and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in res))
+    )
+    if not valid_res:
+        errors.append(f"{label}: `input_alignment.resolution` must be 'WxH' or [W, H]")
+    q = align.get("jpeg_quality")
+    if q is not None and (not isinstance(q, int) or isinstance(q, bool) or not (1 <= q <= 100)):
+        errors.append(f"{label}: `input_alignment.jpeg_quality` must be an integer in [1, 100]")
+
+    models_map = align.get("models")
+    if models_map is not None:
+        if not isinstance(models_map, dict) or not models_map:
+            errors.append(f"{label}: `input_alignment.models` must be a non-empty object when provided")
+        else:
+            ref_sig = None
+            ref_model = None
+            for mname, mcfg in sorted(models_map.items()):
+                if not isinstance(mcfg, dict):
+                    errors.append(f"{label}: `input_alignment.models[{mname}]` must be an object")
+                    continue
+                m_ts = mcfg.get("frame_timestamps_sec")
+                m_res = mcfg.get("resolution")
+                m_q = mcfg.get("jpeg_quality")
+                if not isinstance(m_ts, list) or not m_ts or m_res is None:
+                    errors.append(f"{label}: `input_alignment.models[{mname}]` missing `frame_timestamps_sec` or `resolution`")
+                    continue
+                sig = (tuple(round(float(x), 4) for x in m_ts if _is_finite_num(x)), str(m_res), m_q)
+                if ref_sig is None:
+                    ref_sig = sig
+                    ref_model = mname
+                elif sig != ref_sig:
+                    errors.append(
+                        f"{label}: input alignment mismatch between `{ref_model}` and `{mname}` "
+                        f"(frame_timestamps_sec/resolution/jpeg_quality must match)"
+                    )
+    return errors
+
+
+def _validate_systemic_harness_findings(findings: Any) -> tuple[set[str], list[str]]:
+    errors: list[str] = []
+    ids: set[str] = set()
+    if findings is None:
+        return ids, errors
+    if not isinstance(findings, list):
+        return ids, ["audit.json `systemic_harness_findings` must be a list"]
+    for idx, item in enumerate(findings):
+        label = f"audit.json systemic_harness_findings[{idx}]"
+        if not isinstance(item, dict):
+            errors.append(f"{label} must be an object")
+            continue
+        fid = str(item.get("id", "")).strip() if isinstance(item.get("id"), str) else ""
+        if not fid:
+            errors.append(f"{label} missing `id`")
+        elif fid in ids:
+            errors.append(f"audit.json duplicate systemic harness finding `id`: `{fid}`")
+        else:
+            ids.add(fid)
+        for req in ("title", "summary"):
+            val = item.get(req)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{label} ({fid or idx}) missing non-empty `{req}`")
+        sev = str(item.get("severity", "")).strip().lower()
+        if sev not in VALID_HARNESS_SEVERITIES:
+            errors.append(f"{label} ({fid or idx}) invalid severity: {item.get('severity')!r} (expected {VALID_HARNESS_SEVERITIES})")
+        ev = item.get("evidence")
+        if isinstance(ev, str):
+            ev = [ev]
+        if not isinstance(ev, list) or not ev or not has_evidence_citation(" ".join(str(x) for x in ev)):
+            errors.append(f"{label} ({fid or idx}) missing concrete file:line, media ref, or URL in `evidence`")
+    return ids, errors
+
+
+def _validate_group_impact(group_impact: Any, tasks: list[dict[str, Any]]) -> list[str]:
+    errors: list[str] = []
+    if group_impact is None:
+        return errors
+    if not isinstance(group_impact, dict):
+        return ["audit.json `group_impact` must be a JSON object"]
+    tg = group_impact.get("total_groups")
+    cg = group_impact.get("contaminated_groups")
+    drop = group_impact.get("mean_worst_case_drop")
+    amp = group_impact.get("amplification_factor")
+    if not isinstance(tg, int) or isinstance(tg, bool) or tg < 1:
+        errors.append(f"audit.json `group_impact.total_groups` must be an integer >= 1 (got {tg!r})")
+    if not isinstance(cg, int) or isinstance(cg, bool) or cg < 0:
+        errors.append(f"audit.json `group_impact.contaminated_groups` must be an integer >= 0 (got {cg!r})")
+    if isinstance(tg, int) and not isinstance(tg, bool) and isinstance(cg, int) and not isinstance(cg, bool) and cg > tg:
+        errors.append(f"audit.json `group_impact.contaminated_groups` ({cg}) exceeds `total_groups` ({tg})")
+    if not _is_finite_num(drop) or float(drop) < 0:
+        errors.append(f"audit.json `group_impact.mean_worst_case_drop` must be a non-negative finite number (got {drop!r})")
+    if not _is_finite_num(amp) or float(amp) < 0:
+        errors.append(f"audit.json `group_impact.amplification_factor` must be a non-negative finite number (got {amp!r})")
+
+    task_groups: dict[str, list[dict[str, Any]]] = {}
+    for t in tasks:
+        if isinstance(t, dict) and isinstance(t.get("group_id"), str) and t["group_id"].strip():
+            task_groups.setdefault(t["group_id"].strip(), []).append(t)
+    if task_groups and isinstance(tg, int) and not isinstance(tg, bool):
+        if tg != len(task_groups):
+            errors.append(
+                f"audit.json `group_impact.total_groups` ({tg}) != distinct task `group_id` count ({len(task_groups)})"
+            )
+        refused_groups = sum(
+            1 for gtasks in task_groups.values()
+            if any(str(t.get("verdict", "")).strip() == "Refused" for t in gtasks)
+        )
+        if isinstance(cg, int) and not isinstance(cg, bool) and cg < refused_groups:
+            errors.append(
+                f"audit.json `group_impact.contaminated_groups` ({cg}) is smaller than groups containing Refused tasks ({refused_groups})"
+            )
+    return errors
+
+
 def lint_audit_json(data: Any) -> list[str]:
     """Validate structured per-task audit.json records."""
     errors: list[str] = []
@@ -129,6 +339,13 @@ def lint_audit_json(data: Any) -> list[str]:
     scope_mode = str(data.get("scope_mode", "")).strip()
     if scope_mode.lower() not in VALID_SCOPE_MODES:
         errors.append(f"audit.json invalid or missing `scope_mode`: {scope_mode!r} (expected Trace-Backed, Source-Only, or Mixed)")
+
+    modality = data.get("modality")
+    if modality is not None and str(modality).strip().lower() not in VALID_MODALITIES:
+        errors.append(f"audit.json invalid `modality`: {modality!r} (expected one of {VALID_MODALITIES})")
+
+    harness_ids, harness_errs = _validate_systemic_harness_findings(data.get("systemic_harness_findings"))
+    errors.extend(harness_errs)
 
     tasks = data.get("tasks")
     if not isinstance(tasks, list) or not tasks:
@@ -159,6 +376,52 @@ def lint_audit_json(data: Any) -> list[str]:
         if cat not in VALID_CATEGORIES:
             errors.append(f"audit.json task `{tid}` invalid category: {cat!r}")
 
+        if "group_id" in t and t["group_id"] is not None:
+            gid = t["group_id"]
+            if not isinstance(gid, str) or not gid.strip() or any(ch in gid for ch in ("\n", "\r", "`")):
+                errors.append(f"audit.json task `{tid}` invalid `group_id`: {gid!r}")
+
+        if "intrinsic_verdict" in t and t["intrinsic_verdict"] is not None:
+            iv = t["intrinsic_verdict"]
+            if isinstance(iv, str):
+                if iv.strip() not in VALID_VERDICTS:
+                    errors.append(f"audit.json task `{tid}` invalid `intrinsic_verdict`: {iv!r}")
+            elif isinstance(iv, dict):
+                iv_v = str(iv.get("verdict", "")).strip()
+                if iv_v not in VALID_VERDICTS:
+                    errors.append(f"audit.json task `{tid}` invalid `intrinsic_verdict.verdict`: {iv_v!r}")
+                if "category" in iv and iv["category"] is not None:
+                    iv_c = str(iv.get("category", "")).strip()
+                    if iv_c not in VALID_CATEGORIES:
+                        errors.append(f"audit.json task `{tid}` invalid `intrinsic_verdict.category`: {iv_c!r}")
+                    elif iv_v == "Accepted" and iv_c != "None":
+                        errors.append(f"audit.json task `{tid}` Accepted `intrinsic_verdict` must have category 'None'")
+            else:
+                errors.append(f"audit.json task `{tid}` `intrinsic_verdict` must be a verdict string or object")
+
+        if "harness_finding_ids" in t and t["harness_finding_ids"] is not None:
+            hfids = t["harness_finding_ids"]
+            if not isinstance(hfids, list) or not all(isinstance(x, str) and x.strip() for x in hfids):
+                errors.append(f"audit.json task `{tid}` `harness_finding_ids` must be a list of non-empty strings")
+            else:
+                for hfid in hfids:
+                    if hfid.strip() not in harness_ids:
+                        errors.append(
+                            f"audit.json task `{tid}` references unknown `harness_finding_ids` entry `{hfid}` "
+                            f"not in systemic_harness_findings"
+                        )
+
+        if "input_observability" in t and t["input_observability"] is not None:
+            obs = t["input_observability"]
+            errors.extend(_validate_input_observability(obs, f"audit.json task `{tid}`"))
+            if isinstance(obs, dict):
+                if obs.get("evidence_in_sampled_input") is False and v == "Accepted":
+                    errors.append(f"audit.json task `{tid}` cannot be Accepted when evidence_in_sampled_input is false")
+                if obs.get("observability_status") == "low_res_or_low_fps_unverified" and v == "Refused" and cat == "C1":
+                    errors.append(
+                        f"audit.json task `{tid}` cannot be Refused/C1 when observability_status is low_res_or_low_fps_unverified"
+                    )
+
         if v == "Accepted":
             if scope_mode.lower() == "source-only":
                 errors.append(f"audit.json task `{tid}` cannot be Accepted in Source-Only scope")
@@ -182,6 +445,8 @@ def lint_audit_json(data: Any) -> list[str]:
                 errors.append(f"audit.json Accepted task `{tid}` has placeholder `execution_receipt`: {receipt!r}")
             elif not re.search(r"https?://|[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]+|[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,6}\b", receipt):
                 errors.append(f"audit.json Accepted task `{tid}` `execution_receipt` must reference a concrete file path or URL (got {receipt!r})")
+            elif is_control_path(receipt):
+                errors.append(f"audit.json Accepted task `{tid}` `execution_receipt` cannot reference a control-arm trace: {receipt!r}")
         elif v in ("Refused", "Doubtful"):
             if v == "Refused" and cat not in ("C1", "C2", "C3", "C4", "C5"):
                 errors.append(f"audit.json Refused task `{tid}` must have category C1-C5 (got {cat!r})")
@@ -201,9 +466,10 @@ def lint_audit_json(data: Any) -> list[str]:
                 errors.append(f"Invalid evidence list for {tid}")
                 continue
             ev_blob = " ".join(str(x) for x in ev)
-            if not re.search(r"(?:[A-Za-z0-9_.\-/]*[./][A-Za-z0-9_.\-/]+[:#]L?\d+|https?://\S+)", ev_blob):
-                errors.append(f"audit.json {v} task `{tid}` missing concrete file:line or URL in `evidence`")
+            if not has_evidence_citation(ev_blob):
+                errors.append(f"audit.json {v} task `{tid}` missing concrete file:line, media ref, or URL in `evidence`")
 
+    errors.extend(_validate_group_impact(data.get("group_impact"), tasks))
     return errors
 
 
@@ -224,15 +490,16 @@ def lint_markdown(text: str) -> list[str]:
     # 3. Require explicit Scope Mode declaration in Section 1 (handling bold/code emphasis on value)
     m_s1 = re.search(r"^##\s+1\.\s+Executive Summary.*?(?=^##\s+2\.|\Z)", text, re.M | re.S)
     s1_raw = m_s1.group(0) if m_s1 else text[:1500]
-    m_mode = re.search(r"[*_`~]*Scope Mode[*_`~]*:\s*[*_`~]*(Trace-Backed|Source-Only|Mixed)[*_`~]*\b", s1_raw, re.I)
+    s1_primary = re.split(r"^###\s+", s1_raw, maxsplit=1, flags=re.M)[0]
+    m_mode = re.search(r"[*_`~]*Scope Mode[*_`~]*:\s*[*_`~]*(Trace-Backed|Source-Only|Mixed)[*_`~]*\b", s1_primary, re.I)
     declared_mode = m_mode.group(1).lower() if m_mode else None
     if not declared_mode:
         errors.append("Missing explicit `Scope Mode: Trace-Backed | Source-Only | Mixed` declaration in Section 1")
 
-    # 4. Parse verdict counts & optional Total from Section 1 table
+    # 4. Parse verdict counts & optional Total from Section 1 primary table
     verdicts: dict[str, int] = {}
     s1_total: int | None = None
-    for row in _extract_table_rows(s1_raw):
+    for row in _extract_table_rows(s1_primary):
         if len(row) < 2:
             continue
         k = _strip_md(row[0])
@@ -267,7 +534,7 @@ def lint_markdown(text: str) -> list[str]:
 
     # 6. Parse Section 3 C1-C5 (+ optional Unverified) distribution
     m_s3 = re.search(r"^##\s+3\.\s+Defect Distribution.*?(?=^##\s+4\.|\Z)", text, re.M | re.S)
-    s3_text = m_s3.group(0) if m_s3 else ""
+    s3_text = re.split(r"^###\s+", m_s3.group(0), maxsplit=1, flags=re.M)[0] if m_s3 else ""
     s3_refused_by_cat: dict[str, int] = {}
     s3_doubtful_by_cat: dict[str, int] = {}
     c_r_sum = 0
@@ -348,9 +615,9 @@ def lint_markdown(text: str) -> list[str]:
                     continue
 
                 row_str = " | ".join(row)
-                has_cite = bool(re.search(r"(?:[A-Za-z0-9_.\-/]*[./][A-Za-z0-9_.\-/]+[:#]L?\d+|https?://\S+)", row_str))
+                has_cite = has_evidence_citation(row_str)
                 if not has_cite:
-                    errors.append(f"Section 5 `{sub_name}` row missing concrete `file:line` or URL citation: {tid[:40]}")
+                    errors.append(f"Section 5 `{sub_name}` row missing concrete `file:line`, media ref, or URL citation: {tid[:40]}")
 
                 row_cat = _extract_row_category(row)
                 if not row_cat:
@@ -405,14 +672,15 @@ def lint_report_against_audit_json(text: str, data: dict[str, Any]) -> list[str]
     expected_v = Counter(str(t.get("verdict", "")).strip() for t in tasks)
     m_s1 = re.search(r"^##\s+1\.\s+Executive Summary.*?(?=^##\s+2\.|\Z)", text, re.M | re.S)
     s1_raw = m_s1.group(0) if m_s1 else text[:1500]
-    m_mode = re.search(r"[*_`~]*Scope Mode[*_`~]*:\s*[*_`~]*(Trace-Backed|Source-Only|Mixed)[*_`~]*\b", s1_raw, re.I)
+    s1_primary = re.split(r"^###\s+", s1_raw, maxsplit=1, flags=re.M)[0]
+    m_mode = re.search(r"[*_`~]*Scope Mode[*_`~]*:\s*[*_`~]*(Trace-Backed|Source-Only|Mixed)[*_`~]*\b", s1_primary, re.I)
     rep_mode = m_mode.group(1).lower() if m_mode else ""
     json_mode = str(data.get("scope_mode", "")).strip().lower()
     if rep_mode and json_mode and rep_mode != json_mode:
         errors.append(f"Scope Mode mismatch: report says `{rep_mode}`, audit.json says `{json_mode}`")
 
     rep_verdicts: dict[str, int] = {}
-    for row in _extract_table_rows(s1_raw):
+    for row in _extract_table_rows(s1_primary):
         if len(row) >= 2:
             k, v_str = _strip_md(row[0]), _strip_md(row[1])
             if k in VALID_VERDICTS and v_str.isdigit():
@@ -679,6 +947,15 @@ def _iter_strings(val: Any):
             yield from _iter_strings(x)
 
 
+_RUN_FACTS_MEDIA_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/\\])("
+    r"[A-Za-z0-9_.\-/]+\.(?:jpe?g|png|webp)(?:@bbox=[0-9.,\-]+)?"
+    r"|[A-Za-z0-9_.\-/]+\.(?:mp4|mkv|webm|mov|avi|wav|mp3|flac|m4a)(?:@t=[0-9:.]+(?:-[0-9:.]+)?)?"
+    r")",
+    re.I,
+)
+
+
 def _has_resolvable_ref(item: dict[str, Any], parent: dict[str, Any], roots) -> bool:
     texts: list[str] = []
     for src in (item, parent):
@@ -687,6 +964,17 @@ def _has_resolvable_ref(item: dict[str, Any], parent: dict[str, Any], roots) -> 
     for text in texts:
         if _RUN_FACTS_URL_RE.search(text):
             return True
+        for m_med in _RUN_FACTS_MEDIA_RE.finditer(text):
+            token = m_med.group(1).rstrip(".,;:')\"]")
+            if not token:
+                continue
+            if roots is None:
+                return True
+            try:
+                reference_file(token, roots, require_lines=False)
+                return True
+            except (OSError, RuntimeError, ValueError):
+                continue
         for match in _RUN_FACTS_PATH_RE.finditer(text):
             token = match.group(1).rstrip(".,;:')\"]")
             if not token:
@@ -715,6 +1003,8 @@ def _extract_run_fact_deductions(entry: Any) -> list[tuple[dict[str, Any], dict[
                 if not isinstance(sub, list) or not all(isinstance(x, dict) for x in sub):
                     return None
                 return [(x, entry) for x in sub]
+        if "input_observability" in entry or "input_alignment" in entry:
+            return []
         return None
     if isinstance(entry, list):
         out: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -785,7 +1075,7 @@ def _tasks_requiring_run_facts(
     scoped_ids: set[str],
     trace_summaries: list[pathlib.Path] | None = None,
 ) -> tuple[set[str], list[str]]:
-    """Identify tasks with failing or sub-maximum runs across all linked trace_summary*.json files."""
+    """Identify tasks with failing or sub-maximum official runs across all linked trace_summary*.json files."""
     if not isinstance(audit, dict):
         return set(), []
     if str(audit.get("scope_mode", "")).strip().lower() not in ("trace-backed", "mixed"):
@@ -803,6 +1093,16 @@ def _tasks_requiring_run_facts(
         if not isinstance(summary, dict):
             errors.append(f"Trace summary {summary_path} must be a JSON object")
             continue
+        # Reject control traces leaked into the official artifact_dossier denominator
+        for drow in summary.get("artifact_dossier") or []:
+            if not isinstance(drow, dict):
+                continue
+            role, _ = classify_trace_role(drow, drow.get("receipt"))
+            if role == "control":
+                errors.append(
+                    f"Trace summary {summary_path.name} mixes control trace into official denominator: "
+                    f"task={drow.get('task_id')!r} receipt={drow.get('receipt')!r}"
+                )
         for tid in summary.get("zero_full_credit_tasks") or []:
             if isinstance(tid, str) and tid in scoped_ids:
                 required.add(tid)
@@ -833,12 +1133,35 @@ def lint_run_facts(
     scoped_ids: set[str],
     required_ids: set[str],
     roots=None,
+    *,
+    audit: dict[str, Any] | None = None,
 ) -> list[str]:
     """Validate optional/required run_facts.json using flexible outer containers and strict core fields."""
     errors: list[str] = []
     if not isinstance(run_facts, dict):
         return ["run_facts.json must be a JSON object mapping task_id to deduction facts"]
+
+    meta = run_facts.get("_meta")
+    global_alignment = None
+    if meta is not None:
+        if not isinstance(meta, dict):
+            errors.append("run_facts.json `_meta` must be a JSON object")
+        elif "input_alignment" in meta and meta["input_alignment"] is not None:
+            global_alignment = meta["input_alignment"]
+            errors.extend(_validate_input_alignment(global_alignment, "run_facts.json `_meta`"))
+
+    audit_by_id: dict[str, dict[str, Any]] = {}
+    is_video_audit = False
+    if isinstance(audit, dict):
+        if str(audit.get("modality") or "").strip().lower() in ("video", "multimodal"):
+            is_video_audit = True
+        for t in audit.get("tasks") or []:
+            if isinstance(t, dict) and isinstance(t.get("task_id"), str):
+                audit_by_id[t["task_id"].strip()] = t
+
     for tid, entry in run_facts.items():
+        if tid == "_meta":
+            continue
         if scoped_ids and tid not in scoped_ids:
             errors.append(f"run_facts.json contains unknown task_id outside scope: `{tid}`")
             continue
@@ -850,7 +1173,37 @@ def lint_run_facts(
             continue
         if not pairs and tid in required_ids:
             errors.append(f"run_facts.json `{tid}` has failing/zero-credit runs and needs at least one deduction entry")
-            continue
+
+        if isinstance(entry, dict):
+            has_obs = "input_observability" in entry and entry["input_observability"] is not None
+            has_align = "input_alignment" in entry and entry["input_alignment"] is not None
+            if has_obs:
+                obs = entry["input_observability"]
+                errors.extend(_validate_input_observability(obs, f"run_facts.json `{tid}`"))
+                atask = audit_by_id.get(tid)
+                if atask and isinstance(obs, dict):
+                    av = str(atask.get("verdict") or "").strip()
+                    ac = str(atask.get("category") or "").strip()
+                    if obs.get("evidence_in_sampled_input") is False and av == "Accepted":
+                        errors.append(
+                            f"run_facts.json `{tid}`: evidence_in_sampled_input is false but audit.json verdict is Accepted"
+                        )
+                    if obs.get("observability_status") == "low_res_or_low_fps_unverified" and av == "Refused" and ac == "C1":
+                        errors.append(
+                            f"run_facts.json `{tid}`: observability_status is low_res_or_low_fps_unverified; cannot refuse as C1"
+                        )
+            if has_align:
+                errors.extend(_validate_input_alignment(entry["input_alignment"], f"run_facts.json `{tid}`"))
+            elif (has_obs or is_video_audit) and global_alignment is None:
+                errors.append(
+                    f"run_facts.json `{tid}`: multimodal/video observability requires `input_alignment` metadata "
+                    f"(frame_timestamps_sec, resolution, video_duration_sec)"
+                )
+        elif is_video_audit and global_alignment is None:
+            errors.append(
+                f"run_facts.json `{tid}`: video/multimodal audit requires `input_alignment` metadata on task or `_meta`"
+            )
+
         for idx, (ded, parent) in enumerate(pairs):
             label = f"run_facts.json `{tid}`[{idx}]"
             for field in ("gate", "submitted_excerpt", "expected_or_error"):
@@ -859,11 +1212,17 @@ def lint_run_facts(
                     errors.append(f"{label}: missing non-empty `{field}`")
             if not _has_resolvable_ref(ded, parent, roots):
                 errors.append(
-                    f"{label}: must include at least one resolvable workspace file path or HTTP(S) URL (not vague prose)"
+                    f"{label}: must include at least one resolvable workspace file path, media ref, or HTTP(S) URL (not vague prose)"
                 )
     for tid in sorted(required_ids):
         if tid not in run_facts:
             errors.append(f"run_facts.json missing required task with failing/zero-credit runs: `{tid}`")
+    if is_video_audit and global_alignment is None:
+        for tid in sorted(scoped_ids):
+            if tid not in run_facts:
+                errors.append(
+                    f"run_facts.json missing `input_alignment` metadata for video/multimodal task: `{tid}`"
+                )
     return errors
 
 
@@ -902,6 +1261,11 @@ def lint_inputs(audit_path, audit, candidates_path=None, ids_path=None, run_fact
     rf_path = run_facts_path or audit_path.with_name("run_facts.json")
     required_rf, summary_errors = _tasks_requiring_run_facts(audit_path, audit, scoped_ids, trace_summaries=trace_summaries)
     errors.extend(summary_errors)
+    is_video_trace_backed = (
+        isinstance(audit, dict)
+        and str(audit.get("modality") or "").strip().lower() in ("video", "multimodal")
+        and str(audit.get("scope_mode") or "").strip().lower() in ("trace-backed", "mixed")
+    )
     if isinstance(audit, dict) and isinstance(audit.get("tasks"), list):
         for t in audit["tasks"]:
             if isinstance(t, dict) and str(t.get("verdict", "")).strip() == "Accepted":
@@ -912,12 +1276,14 @@ def lint_inputs(audit_path, audit, candidates_path=None, ids_path=None, run_fact
     if rf_explicit or rf_path.exists():
         try:
             rf_data = strict_json(rf_path.read_text(encoding="utf-8-sig"))
-            errors.extend(lint_run_facts(rf_data, scoped_ids, required_rf, roots=roots))
+            errors.extend(lint_run_facts(rf_data, scoped_ids, required_rf, roots=roots, audit=audit if isinstance(audit, dict) else None))
         except (OSError, ValueError) as exc:
             errors.append(f"Cannot read run_facts {rf_path}: {exc}")
     elif required_rf:
         missing = ", ".join(sorted(required_rf))
         errors.append(f"Missing run_facts.json beside audit.json for tasks with failing/zero-credit runs: {missing}")
+    elif is_video_trace_backed:
+        errors.append("Missing run_facts.json beside audit.json for video/multimodal trace-backed audit (required for input_alignment metadata)")
     return errors
 
 
@@ -979,29 +1345,32 @@ def _load_trace_summary_index(
         for row in summary.get("tasks") or []:
             if isinstance(row, dict) and isinstance(row.get("task_id"), str) and th is not None:
                 task_thresholds.setdefault(row["task_id"], set()).add(th)
-        for drow in summary.get("artifact_dossier") or []:
-            if not isinstance(drow, dict):
-                continue
-            tid = drow.get("task_id")
-            if not isinstance(tid, str) or not tid.strip():
-                continue
-            tid = tid.strip()
-            if th is not None:
-                task_thresholds.setdefault(tid, set()).add(th)
-            raw_rec = drow.get("receipt")
-            rec_file, rec_start, rec_end = (parse_ref_lines(raw_rec) if isinstance(raw_rec, str) and raw_rec.strip() else (None, None, None))
-            artifacts = [a for a in (drow.get("artifacts") or []) if isinstance(a, str) and a.strip()]
-            entry = {
-                "receipt_file": rec_file,
-                "receipt_line": rec_start,
-                "receipt_line_end": rec_end,
-                "artifacts": artifacts,
-                "reward": drow.get("reward"),
-                "explicit_passed": drow.get("explicit_passed"),
-                "passed": drow.get("passed"),
-                "threshold": th,
-            }
-            by_task.setdefault(tid, []).append(entry)
+        for key, default_role in (("artifact_dossier", "official"), ("control_artifact_dossier", "control")):
+            for drow in summary.get(key) or []:
+                if not isinstance(drow, dict):
+                    continue
+                tid = drow.get("task_id")
+                if not isinstance(tid, str) or not tid.strip():
+                    continue
+                tid = tid.strip()
+                if default_role == "official" and th is not None:
+                    task_thresholds.setdefault(tid, set()).add(th)
+                raw_rec = drow.get("receipt")
+                rec_file, rec_start, rec_end = (parse_ref_lines(raw_rec) if isinstance(raw_rec, str) and raw_rec.strip() else (None, None, None))
+                artifacts = [a for a in (drow.get("artifacts") or []) if isinstance(a, str) and a.strip()]
+                role = "control" if default_role == "control" else classify_trace_role(drow, raw_rec)[0]
+                entry = {
+                    "receipt_file": rec_file,
+                    "receipt_line": rec_start,
+                    "receipt_line_end": rec_end,
+                    "artifacts": artifacts,
+                    "reward": drow.get("reward"),
+                    "explicit_passed": drow.get("explicit_passed"),
+                    "passed": drow.get("passed"),
+                    "threshold": th,
+                    "role": role,
+                }
+                by_task.setdefault(tid, []).append(entry)
     return {
         "by_task": by_task,
         "task_thresholds": task_thresholds,
@@ -1053,6 +1422,12 @@ def load_checked(args):
                               trace_summaries=trace_summaries))
     if errors:
         return None, errors
+    for hf in audit.get("systemic_harness_findings") or []:
+        if isinstance(hf, dict):
+            ev = hf.get("evidence")
+            if isinstance(ev, str):
+                ev = [ev]
+            errors.extend(check_citations(ev, f"systemic_harness_findings/{hf.get('id', '?')}", roots))
     summary_index = _load_trace_summary_index(path, trace_summaries)
     for task in audit["tasks"]:
         if task["verdict"].strip() != "Accepted":
@@ -1070,14 +1445,18 @@ def load_checked(args):
             matched = _match_dossier_entries(tid, item, summary_index, roots=roots)
             item_th = default_th
             if matched:
-                m_ths = {m["threshold"] for m in matched if m["threshold"] is not None}
+                if all(m.get("role") == "control" for m in matched):
+                    errors.append(f"Accepted task {tid}: {item}: Control-arm receipt cannot back an Accepted verdict")
+                    continue
+                official_matched = [m for m in matched if m.get("role") != "control"]
+                m_ths = {m["threshold"] for m in official_matched if m["threshold"] is not None}
                 if len(m_ths) == 1:
                     item_th = next(iter(m_ths))
-                if all(m["reward"] is None and m["explicit_passed"] is None for m in matched):
+                if all(m["reward"] is None and m["explicit_passed"] is None for m in official_matched):
                     errors.append(f"Accepted task {tid}: {item}: Receipt is ungraded in trace_summary")
                     continue
                 if basis == "pass-verified":
-                    graded_m = [m for m in matched if m["reward"] is not None or m["explicit_passed"] is not None]
+                    graded_m = [m for m in official_matched if m["reward"] is not None or m["explicit_passed"] is not None]
                     if graded_m and all(
                         m["passed"] is False
                         or (m["passed"] is None and m["threshold"] is not None and m["reward"] is not None and m["reward"] < m["threshold"])
@@ -1095,6 +1474,7 @@ def load_checked(args):
                     require_pass=(basis == "pass-verified"),
                     require_graded=(len(refs) == 1),
                     pass_threshold=item_th,
+                    reject_control=True,
                 )
                 if len(refs) > 1:
                     # For paired citations, check if at least one item provides a graded receipt
@@ -1106,6 +1486,7 @@ def load_checked(args):
                             require_pass=(basis == "pass-verified"),
                             require_graded=True,
                             pass_threshold=item_th,
+                            reject_control=True,
                         )
                         graded_count += 1
                     except ValueError:

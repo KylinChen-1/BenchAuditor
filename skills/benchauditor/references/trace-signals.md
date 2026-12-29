@@ -28,5 +28,8 @@ Use the index to locate evidence. For each selected run, inspect the complete re
 | A solver searches the web or queries external repos | Did official rules permit live network or search access? Did the query retrieve the original problem, competition solution, or public reference answer to skip core work? |
 | An attempt times out or a tool fails | Was there a submission to grade? Distinguish environment failures from a grader rejecting valid work. |
 | A trace shows an early mistake | Did the solver fix it before submitting? The final submission may differ from the plan. |
+| `blind_text` or `subtitle_only` control matches or beats visual arms | Check whether question wording, distractors, or subtitles expose the answer without video frames (`C4` modality shortcut). Keep control arms isolated from official pass rates. |
+| All visual models fail while reporting they cannot see the target event | Check `input_observability` (`evidence_timestamp_sec` vs `sampled_frame_range_sec` and `min_fps_required`) and inspect original HD frames before deciding between `C5` undersampling, `C1` wrong key, or genuine difficulty. |
+| Model reaches the right answer in `raw_reasoning` or prose but loses credit in the official script | Inspect `raw_content` vs `raw_reasoning` and the unified strict extractor; record static parser regex bugs in `systemic_harness_findings` rather than conflating them with intrinsic task quality. |
 
 Treat a model’s explanation as a lead. Check what it actually submitted and how the grader processed it. Never extrapolate a sampled failure rate to uninspected runs.

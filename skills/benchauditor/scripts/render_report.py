@@ -32,6 +32,58 @@ def _cell_safe(val: Any) -> str:
     return str(val or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "'").strip()
 
 
+def _extract_intrinsic(task: dict[str, Any]) -> tuple[str | None, str | None]:
+    iv = task.get("intrinsic_verdict")
+    if isinstance(iv, str) and iv.strip():
+        return iv.strip(), None
+    if isinstance(iv, dict):
+        v = str(iv.get("verdict") or "").strip() or None
+        c = str(iv.get("category") or "").strip() or None
+        return v, c
+    return None, None
+
+
+def _compute_group_impact(data: dict[str, Any], tasks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    gi = data.get("group_impact")
+    if isinstance(gi, dict):
+        return gi
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for t in tasks:
+        gid = t.get("group_id")
+        if isinstance(gid, str) and gid.strip():
+            groups.setdefault(gid.strip(), []).append(t)
+    if not groups:
+        return None
+    total_groups = len(groups)
+    contaminated = sum(1 for gtasks in groups.values() if any(t["verdict"] == "Refused" for t in gtasks))
+    total_tasks = sum(len(gtasks) for gtasks in groups.values())
+    refused_tasks = sum(1 for gtasks in groups.values() for t in gtasks if t["verdict"] == "Refused")
+    task_rate = (refused_tasks / total_tasks) if total_tasks else 0.0
+    group_rate = (contaminated / total_groups) if total_groups else 0.0
+    amp = round(group_rate / task_rate, 2) if task_rate > 0 else 0.0
+    return {
+        "total_groups": total_groups,
+        "contaminated_groups": contaminated,
+        "contaminated_group_rate": round(group_rate, 4),
+        "refused_task_rate": round(task_rate, 4),
+        "mean_worst_case_drop": round(group_rate, 4),
+        "amplification_factor": amp,
+        "scoring_rule": "Auto-derived from task group_id (any Refused task contaminates its group)",
+    }
+
+
+def _task_annotations(t: dict[str, Any]) -> str:
+    notes: list[str] = []
+    gid = t.get("group_id")
+    if isinstance(gid, str) and gid.strip():
+        notes.append(f"Group: {_cell_safe(gid)}")
+    iv_v, iv_c = _extract_intrinsic(t)
+    if iv_v:
+        label = f"{iv_v}/{iv_c}" if iv_c and iv_c != "None" else iv_v
+        notes.append(f"Intrinsic: {_cell_safe(label)}")
+    return (" [" + "; ".join(notes) + "]") if notes else ""
+
+
 def render_markdown(data: dict[str, Any]) -> str:
     benchmark = data.get("benchmark", "Unnamed Benchmark")
     version = data.get("version", "unspecified")
@@ -85,6 +137,39 @@ def render_markdown(data: dict[str, Any]) -> str:
         f"| Doubtful | {dbt_n} | {pct(dbt_n)} |",
         f"| Refused | {ref_n} | {pct(ref_n)} |",
         f"| Total | {total} | 100.0% |",
+    ]
+
+    harness_findings = [h for h in (data.get("systemic_harness_findings") or []) if isinstance(h, dict)]
+    has_intrinsic = any(_extract_intrinsic(t)[0] is not None for t in tasks)
+    if harness_findings or has_intrinsic:
+        lines.extend(["", "### Two-Layer Verdict Breakdown (Harness vs. Intrinsic Task Quality)", ""])
+        if has_intrinsic:
+            intr_counts = Counter(_extract_intrinsic(t)[0] or t["verdict"] for t in tasks)
+            lines.extend([
+                "| Verdict Layer | Accepted | Doubtful | Refused |",
+                "| --- | ---: | ---: | ---: |",
+                f"| Observed (Combined) | {acc_n} | {dbt_n} | {ref_n} |",
+                f"| Intrinsic Task Quality | {intr_counts['Accepted']} | {intr_counts['Doubtful']} | {intr_counts['Refused']} |",
+                "",
+            ])
+        if harness_findings:
+            lines.extend([
+                "| Harness ID | Severity | Scope | Summary & Evidence |",
+                "| --- | --- | --- | --- |",
+            ])
+            for hf in harness_findings:
+                hid = _cell_safe(hf.get("id", ""))
+                sev = _cell_safe(hf.get("severity", ""))
+                raw_scope = hf.get("affected_scope", "unspecified")
+                scope_str = ", ".join(str(x) for x in raw_scope) if isinstance(raw_scope, list) else str(raw_scope)
+                ev = hf.get("evidence") or []
+                ev_list = ev if isinstance(ev, list) else [ev]
+                cites = ", ".join(f"`{_cell_safe(x)}`" for x in ev_list if str(x).strip())
+                title = _cell_safe(hf.get("title", ""))
+                summ = _cell_safe(hf.get("summary", ""))
+                lines.append(f"| `{hid}` | {sev} | {_cell_safe(scope_str)} | **{title}**: {summ} ({cites}) |")
+
+    lines.extend([
         "",
         "## 2. Scope & Version",
         "",
@@ -97,7 +182,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         "",
         "| Category | Refused | Doubtful | Total |",
         "| --- | ---: | ---: | ---: |",
-    ]
+    ])
 
     for c in ("C1", "C2", "C3", "C4", "C5"):
         rn = ref_by_cat[c]
@@ -107,6 +192,31 @@ def render_markdown(data: dict[str, Any]) -> str:
     unv_d = dbt_by_cat["Unverified"]
     if unv_d > 0:
         lines.append(f"| Unverified (Missing or Incompatible Evidence) | 0 | {unv_d} | {unv_d} |")
+
+    group_impact = _compute_group_impact(data, tasks)
+    if group_impact is not None:
+        tg = group_impact.get("total_groups", 0)
+        cg = group_impact.get("contaminated_groups", 0)
+        cg_pct = f"{(100.0 * cg / tg):.1f}%" if tg else "0.0%"
+        drop = group_impact.get("mean_worst_case_drop", 0.0)
+        amp = group_impact.get("amplification_factor", 0.0)
+        rule = str(group_impact.get("scoring_rule") or "").strip()
+        lines.extend([
+            "",
+            "### Group-Level Non-Linear Amplification Impact",
+            "",
+        ])
+        if rule:
+            lines.append(f"- Scoring Rule: {_cell_safe(rule)}")
+        lines.extend([
+            "",
+            "| Metric | Value |",
+            "| --- | ---: |",
+            f"| Total Groups | {tg} |",
+            f"| Contaminated Groups | {cg} ({cg_pct}) |",
+            f"| Mean Worst-Case Drop | {drop} |",
+            f"| Amplification Factor | {amp}x |",
+        ])
 
     lines.extend(["", "## 4. Representative Cases", ""])
     rep_tasks = [t for t in tasks if t["verdict"] == "Refused"][:3]
@@ -140,7 +250,7 @@ def render_markdown(data: dict[str, Any]) -> str:
             ev = t.get("evidence") or []
             cites = ", ".join(f"`{_cell_safe(x)}`" for x in (ev if isinstance(ev, list) else [ev]))
             tags = f"[{t['fault_location']}] [{t['persistence']}]"
-            summary = _cell_safe(t.get("summary", ""))
+            summary = _cell_safe(t.get("summary", "")) + _task_annotations(t)
             lines.append(f"| `{_cell_safe(t['task_id'])}` | {t['category']} | {tags} | {summary} ({cites}) |")
         lines.append("")
 
@@ -156,7 +266,7 @@ def render_markdown(data: dict[str, Any]) -> str:
             ev = t.get("evidence") or []
             cites = ", ".join(f"`{_cell_safe(x)}`" for x in (ev if isinstance(ev, list) else [ev]))
             tags = f"[{t['fault_location']}] [{t['persistence']}]"
-            summary = _cell_safe(t.get("summary", ""))
+            summary = _cell_safe(t.get("summary", "")) + _task_annotations(t)
             lines.append(f"| `{_cell_safe(t['task_id'])}` | {t['category']} | {tags} | {summary} ({cites}) |")
         lines.append("")
 
@@ -171,7 +281,7 @@ def render_markdown(data: dict[str, Any]) -> str:
         for t in acc_tasks:
             basis = _cell_safe(t.get("evidence_basis", ""))
             receipt = _cell_safe(t.get("execution_receipt", ""))
-            summary = _cell_safe(t.get("summary", ""))
+            summary = _cell_safe(t.get("summary", "")) + _task_annotations(t)
             lines.append(f"| `{_cell_safe(t['task_id'])}` | `{basis}` | `{receipt}` | {summary} |")
         lines.append("")
 
