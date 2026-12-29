@@ -43,28 +43,42 @@ _AV_REF_RE = re.compile(
     r"^(.+\.(?:mp4|mkv|webm|mov|avi|wav|mp3|flac|m4a))(?:@t=([^@\s]+))?$",
     re.I,
 )
+_TS_PLAIN_RE = re.compile(r"^\d+(?:\.\d+)?$")
+_TS_MMSS_RE = re.compile(r"^(\d+):(\d{1,2}(?:\.\d+)?)$")
+_TS_HHMMSS_RE = re.compile(r"^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$")
+_URL_FULL_RE = re.compile(r"^https?://[^/\s?#]+(?:[/?#]\S*)?$", re.I)
 _EVIDENCE_CITE_RE = re.compile(
     r"(?:"
-    r"https?://\S+"
+    r"https?://[^/\s?#]+(?:[/?#]\S*)?"
     r"|[A-Za-z0-9_.\-/]*[./][A-Za-z0-9_.\-/]+[:#]L?\d+"
-    r"|[A-Za-z0-9_.\-/]+\.(?:jpe?g|png|webp)(?:@bbox=[0-9.,\-]+)?"
-    r"|[A-Za-z0-9_.\-/]+\.(?:mp4|mkv|webm|mov|avi|wav|mp3|flac|m4a)@t=[0-9:.]+(?:-[0-9:.]+)?"
+    r"|(?:^|(?<=[\s(\[`'\"|,]))[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]*[A-Za-z0-9_\-]\.(?:jpe?g|png|webp)(?:@bbox=\d+(?:\.\d+)?,\d+(?:\.\d+)?,\d+(?:\.\d+)?,\d+(?:\.\d+)?)?"
+    r"|(?:^|(?<=[\s(\[`'\"|,]))[A-Za-z0-9_.\-/]*[A-Za-z0-9_\-]\.(?:mp4|mkv|webm|mov|avi|wav|mp3|flac|m4a)@t=\d+(?::\d{1,2}){0,2}(?:\.\d+)?(?:-\d+(?::\d{1,2}){0,2}(?:\.\d+)?)?"
     r")",
     re.I,
 )
-_MEDIA_DURATION_CACHE: dict[tuple[str, int, int], float | None] = {}
+_MEDIA_DURATION_CACHE: dict[tuple[str, int, int], tuple[str, float | None]] = {}
+
+
+def _strip_ref_suffix(raw: str) -> str:
+    s = raw.strip().replace("\\", "/")
+    s = re.sub(r"@(?:t|bbox)=[^@\s]+$", "", s, flags=re.I)
+    s = re.sub(r"[:#]L?\d+(?:-L?\d+)?$", "", s)
+    return s
 
 
 def is_control_path(path_or_ref: str | pathlib.Path | None) -> bool:
     """Return True if a path or reference resides inside a control-traces directory or uses a control filename."""
     if not path_or_ref:
         return False
-    raw = str(path_or_ref).replace("\\", "/")
+    raw = _strip_ref_suffix(str(path_or_ref))
+    if not raw:
+        return False
     parts = [p.lower() for p in pathlib.PurePosixPath(raw).parts]
     if any(p in CONTROL_DIR_NAMES for p in parts[:-1]):
         return True
     name = parts[-1] if parts else ""
-    return name.startswith("control_") or ".control." in name
+    stem = pathlib.PurePosixPath(name).stem
+    return name.startswith("control_") or ".control." in name or stem == "control"
 
 
 def extract_trace_arm(obj: dict[str, Any] | None) -> str | None:
@@ -123,10 +137,38 @@ def classify_trace_role(
     return "official", conflict
 
 
+def is_valid_evidence_item(item: str) -> bool:
+    """Return True if a single evidence string is a valid URL, file:line, image slice, or AV@t citation."""
+    if not isinstance(item, str):
+        return False
+    s = item.strip()
+    if not s or "\n" in s or "\r" in s:
+        return False
+    if _URL_FULL_RE.fullmatch(s):
+        return True
+    try:
+        media = parse_media_ref(s)
+    except ValueError:
+        return False
+    if media is not None:
+        return media["kind"] == "image" or media["start_sec"] is not None
+    base, start, end = parse_ref_lines(s)
+    if start is not None and end is not None and base.strip():
+        stem = pathlib.PurePosixPath(base.replace("\\", "/")).name
+        if stem and any(ch.isalnum() for ch in stem) and ("." in stem or "/" in base.replace("\\", "/")):
+            return 1 <= start <= end
+    return False
+
+
 def has_evidence_citation(text: str) -> bool:
     """Return True if text contains a file:line, URL, image slice, or AV timestamp citation."""
     if not isinstance(text, str) or not text.strip():
         return False
+    for tok in re.findall(r"`([^`\r\n]+)`", text):
+        if is_valid_evidence_item(tok):
+            return True
+    if is_valid_evidence_item(text):
+        return True
     return bool(_EVIDENCE_CITE_RE.search(text))
 
 
@@ -135,27 +177,37 @@ def _parse_timestamp_sec(token: str) -> float:
     if not tok:
         raise ValueError("Empty timestamp")
     if ":" in tok:
-        parts = tok.split(":")
-        if len(parts) not in (2, 3):
-            raise ValueError(f"Invalid timestamp format: {token!r}")
-        try:
-            nums = [float(p) for p in parts]
-        except ValueError as exc:
-            raise ValueError(f"Invalid timestamp number: {token!r}") from exc
-        if any(not math.isfinite(n) or n < 0 for n in nums):
-            raise ValueError(f"Invalid negative or non-finite timestamp: {token!r}")
-        if len(nums) == 2:
-            sec = nums[0] * 60.0 + nums[1]
-        else:
-            sec = nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
-        return sec
-    try:
-        val = float(tok)
-    except ValueError as exc:
-        raise ValueError(f"Invalid timestamp seconds: {token!r}") from exc
+        m2 = _TS_MMSS_RE.fullmatch(tok)
+        if m2:
+            mins = int(m2.group(1))
+            secs = float(m2.group(2))
+            if not math.isfinite(secs) or secs >= 60.0:
+                raise ValueError(f"Timestamp seconds out of range (<60 expected): {token!r}")
+            return mins * 60.0 + secs
+        m3 = _TS_HHMMSS_RE.fullmatch(tok)
+        if m3:
+            hrs = int(m3.group(1))
+            mins = int(m3.group(2))
+            secs = float(m3.group(3))
+            if mins >= 60 or not math.isfinite(secs) or secs >= 60.0:
+                raise ValueError(f"Timestamp MM:SS out of range (<60 expected): {token!r}")
+            return hrs * 3600.0 + mins * 60.0 + secs
+        raise ValueError(f"Invalid timestamp format: {token!r}")
+    if not _TS_PLAIN_RE.fullmatch(tok):
+        raise ValueError(f"Invalid timestamp seconds: {token!r}")
+    val = float(tok)
     if not math.isfinite(val) or val < 0:
         raise ValueError(f"Timestamp must be finite and non-negative: {token!r}")
     return val
+
+
+def _has_valid_media_basename(path_str: str) -> bool:
+    norm = path_str.strip().replace("\\", "/")
+    if not norm or "://" in norm or norm.endswith("/"):
+        return False
+    p = pathlib.PurePosixPath(norm)
+    stem = p.stem
+    return bool(stem and any(ch.isalnum() for ch in stem) and stem not in (".", ".."))
 
 
 def parse_media_ref(ref: str) -> dict[str, Any] | None:
@@ -169,6 +221,8 @@ def parse_media_ref(ref: str) -> dict[str, Any] | None:
     m_img = _IMAGE_REF_RE.fullmatch(s)
     if m_img:
         base, bbox_raw = m_img.group(1), m_img.group(2)
+        if not _has_valid_media_basename(base):
+            raise ValueError(f"Invalid image media filename: {ref!r}")
         bbox: tuple[float, float, float, float] | None = None
         if bbox_raw is not None:
             parts = bbox_raw.split(",")
@@ -188,6 +242,8 @@ def parse_media_ref(ref: str) -> dict[str, Any] | None:
     m_av = _AV_REF_RE.fullmatch(s)
     if m_av:
         base, time_raw = m_av.group(1), m_av.group(2)
+        if not _has_valid_media_basename(base):
+            raise ValueError(f"Invalid audio/video media filename: {ref!r}")
         if time_raw is None:
             return {"kind": "av", "path": base, "start_sec": None, "end_sec": None}
         if "-" in time_raw:
@@ -207,15 +263,76 @@ def parse_media_ref(ref: str) -> dict[str, Any] | None:
     return None
 
 
-def probe_media_duration(path: pathlib.Path) -> float | None:
-    """Return media duration in seconds via ffprobe when available, or None if unavailable/unreadable."""
+def _probe_image_dimensions(path: pathlib.Path) -> tuple[int, int] | None:
+    """Return image (width, height) via PIL or pure-stdlib header parsing for PNG/JPEG/WEBP."""
+    try:
+        from PIL import Image  # type: ignore
+
+        with Image.open(path) as im:
+            return int(im.width), int(im.height)
+    except Exception:
+        pass
+    try:
+        head = path.read_bytes()
+    except OSError:
+        return None
+    # PNG: 8-byte signature + IHDR chunk
+    if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        w = int.from_bytes(head[16:20], "big")
+        h = int.from_bytes(head[20:24], "big")
+        return (w, h) if w > 0 and h > 0 else None
+    # JPEG: scan SOF markers
+    if len(head) >= 4 and head[:2] == b"\xff\xd8":
+        i = 2
+        while i + 9 < len(head):
+            if head[i] != 0xFF:
+                break
+            while i < len(head) and head[i] == 0xFF:
+                i += 1
+            if i >= len(head):
+                break
+            marker = head[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or (0xD0 <= marker <= 0xD7):
+                continue
+            if i + 2 > len(head):
+                break
+            length = int.from_bytes(head[i : i + 2], "big")
+            if length < 2 or i + length > len(head):
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and i + 7 <= len(head):
+                h = int.from_bytes(head[i + 3 : i + 5], "big")
+                w = int.from_bytes(head[i + 5 : i + 7], "big")
+                return (w, h) if w > 0 and h > 0 else None
+            i += length
+    # WEBP: RIFF....WEBP
+    if len(head) >= 30 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        chunk = head[12:16]
+        if chunk == b"VP8X":
+            w = 1 + int.from_bytes(head[24:27], "little")
+            h = 1 + int.from_bytes(head[27:30], "little")
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8 " and len(head) >= 30:
+            w = int.from_bytes(head[26:28], "little") & 0x3FFF
+            h = int.from_bytes(head[28:30], "little") & 0x3FFF
+            return (w, h) if w > 0 and h > 0 else None
+        if chunk == b"VP8L" and len(head) >= 25:
+            bits = int.from_bytes(head[21:25], "little")
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return (w, h) if w > 0 and h > 0 else None
+    return None
+
+
+def probe_media_duration_checked(path: pathlib.Path) -> tuple[str, float | None]:
+    """Return ('unavailable', None), ('ok', duration_sec), or ('invalid', None) via ffprobe."""
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
-        return None
+        return "unavailable", None
     try:
         st = path.stat()
     except OSError:
-        return None
+        return "invalid", None
     key = (str(path), st.st_mtime_ns, st.st_size)
     if key in _MEDIA_DURATION_CACHE:
         return _MEDIA_DURATION_CACHE[key]
@@ -224,8 +341,8 @@ def probe_media_duration(path: pathlib.Path) -> float | None:
             [
                 ffprobe,
                 "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
+                "-show_entries", "format=duration:stream=duration",
+                "-of", "json",
                 str(path),
             ],
             capture_output=True,
@@ -234,18 +351,36 @@ def probe_media_duration(path: pathlib.Path) -> float | None:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return None
-    dur: float | None = None
+        return "unavailable", None
+    res: tuple[str, float | None] = ("invalid", None)
     if proc.returncode == 0:
-        raw = (proc.stdout or "").strip()
         try:
-            val = float(raw)
-            if math.isfinite(val) and val > 0:
-                dur = val
+            info = json.loads(proc.stdout or "{}")
         except ValueError:
-            dur = None
-    _MEDIA_DURATION_CACHE[key] = dur
-    return dur
+            info = {}
+        cands = []
+        fmt = info.get("format") or {}
+        if isinstance(fmt, dict) and fmt.get("duration") not in (None, "", "N/A"):
+            cands.append(fmt["duration"])
+        for st_obj in info.get("streams") or []:
+            if isinstance(st_obj, dict) and st_obj.get("duration") not in (None, "", "N/A"):
+                cands.append(st_obj["duration"])
+        for raw in cands:
+            try:
+                val = float(raw)
+                if math.isfinite(val) and val > 0:
+                    res = ("ok", val)
+                    break
+            except (TypeError, ValueError):
+                continue
+    _MEDIA_DURATION_CACHE[key] = res
+    return res
+
+
+def probe_media_duration(path: pathlib.Path) -> float | None:
+    """Return media duration in seconds via ffprobe when available, or None if unavailable/unreadable."""
+    status, dur = probe_media_duration_checked(path)
+    return dur if status == "ok" else None
 
 
 def raise_csv_field_limit() -> None:
@@ -331,13 +466,26 @@ def reference_file(ref, roots, *, require_lines):
         if path.stat().st_size == 0:
             raise ValueError("Empty media evidence file")
         if media["kind"] == "image":
+            dims = _probe_image_dimensions(path)
+            if dims is None and path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                raise ValueError("Corrupt or unreadable image evidence file")
+            bbox = media.get("bbox")
+            if bbox is not None and dims is not None:
+                w, h = dims
+                # Allow normalized [0, 1] bboxes; enforce pixel bounds otherwise
+                if max(bbox) > 1.0 and (bbox[2] > w + 1e-6 or bbox[3] > h + 1e-6):
+                    raise ValueError(
+                        f"@bbox {bbox} exceeds image dimensions {w}x{h}"
+                    )
             return path
         if media["start_sec"] is None:
             if require_lines:
                 raise ValueError("Audio/video evidence requires @t=<sec> or @t=<start>-<end>")
             return path
-        dur = probe_media_duration(path)
-        if dur is not None and media["end_sec"] > dur + 0.5:
+        status, dur = probe_media_duration_checked(path)
+        if status == "invalid":
+            raise ValueError("Corrupt or unreadable audio/video file (ffprobe failed)")
+        if status == "ok" and dur is not None and media["end_sec"] > dur + 0.5:
             raise ValueError(f"Timestamp {media['end_sec']}s exceeds media duration {dur:.2f}s")
         return path
     base, start, end = parse_ref_lines(ref)
@@ -750,13 +898,21 @@ def check_receipt(
     """Check local evidence without guessing an unspecified pass threshold or fetching URLs."""
     if require_graded is None:
         require_graded = bool(require_pass)
+    if parse_media_ref(ref) is not None:
+        raise ValueError("Media file cannot serve as a grading receipt")
     path = reference_file(ref, roots, require_lines=False)
     if path is None:
         return "remote"
-    if reject_control and is_control_path(ref):
-        raise ValueError("Control-arm receipt cannot back an Accepted verdict")
-    _, start, end = parse_ref_lines(ref)
     suffix = path.suffix.lower()
+    if suffix in IMAGE_EXTENSIONS or suffix in AV_EXTENSIONS:
+        raise ValueError("Media file cannot serve as a grading receipt")
+    if reject_control:
+        if is_control_path(ref):
+            raise ValueError("Control-arm receipt cannot back an Accepted verdict")
+        for root in roots:
+            if path.is_relative_to(root) and is_control_path(path.relative_to(root)):
+                raise ValueError("Control-arm receipt cannot back an Accepted verdict")
+    _, start, end = parse_ref_lines(ref)
     if suffix == ".jsonl":
         return _check_jsonl_receipt(
             path,

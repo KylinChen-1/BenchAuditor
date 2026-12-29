@@ -21,7 +21,7 @@ from typing import Any
 from .budget import BudgetExceededError, BudgetGuard, DEFAULT_MAX_BUDGET_USD, assert_model_allowed
 from .client import StatelessMultimodalClient, build_sandbox_messages
 from .frames import extract_aligned_frames
-from .parser import grade_mcq_strict
+from .parser import grade_mcq_strict, normalize_ground_truth
 from .workspace import (
     ARM_ROLES,
     append_trace_record,
@@ -52,6 +52,25 @@ def resolve_api_config(
         if val:
             return (base_url or default_url), val
     raise RuntimeError("No API key found in OPENROUTER_API_KEY, MOONSHOT_API_KEY, or DEEPSEEK_API_KEY")
+
+
+def _validate_tasks_manifest(tasks: list[dict[str, Any]]) -> None:
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError("tasks manifest must be a non-empty list of task objects")
+    seen: set[str] = set()
+    for idx, task in enumerate(tasks):
+        if not isinstance(task, dict):
+            raise ValueError(f"tasks[{idx}] must be a JSON object")
+        raw_tid = task.get("task_id")
+        if not isinstance(raw_tid, str) or not raw_tid.strip():
+            raise ValueError(f"tasks[{idx}] missing non-empty `task_id`")
+        tid = raw_tid.strip()
+        if tid in seen:
+            raise ValueError(f"Duplicate task_id in manifest: {tid!r}")
+        seen.add(tid)
+        valid_choices = tuple(task.get("valid_choices") or ("A", "B", "C", "D", "E", "F", "G", "H"))
+        raw_gt = str(task.get("answer") or task.get("ground_truth") or "")
+        normalize_ground_truth(raw_gt, valid_choices=valid_choices)
 
 
 def prepare_frames_manifest(
@@ -97,7 +116,19 @@ async def run_ablation(
     allow_expensive: bool = False,
     retry_truncated: bool = False,
 ) -> dict[str, Any]:
-    for m in models:
+    _validate_tasks_manifest(tasks)
+
+    dedup_models = list(dict.fromkeys(str(m).strip() for m in models if str(m).strip()))
+    dedup_arms = list(dict.fromkeys(str(a).strip() for a in arms if str(a).strip()))
+    if not dedup_models:
+        raise ValueError("models must contain at least one model ID")
+    if not dedup_arms:
+        raise ValueError("arms must contain at least one ablation arm")
+
+    for arm in dedup_arms:
+        if arm not in ARM_ROLES:
+            raise ValueError(f"Unsupported arm {arm!r}; expected one of {tuple(ARM_ROLES)}")
+    for m in dedup_models:
         assert_model_allowed(m, base_url, allow_expensive=allow_expensive)
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -108,6 +139,17 @@ async def run_ablation(
         max_width=max_width,
         jpeg_quality=jpeg_quality,
     )
+    needs_visual = any(a in ("frames_only", "frames_with_sub") for a in dedup_arms)
+    if needs_visual:
+        for task in tasks:
+            tid = str(task["task_id"]).strip()
+            vid = str(task.get("video_id") or "").strip()
+            fmeta = frames_manifest.get(vid) or {}
+            if not fmeta.get("frame_paths"):
+                raise ValueError(
+                    f"Task {tid!r} (video_id={vid!r}) has no extracted frames for visual arms {dedup_arms}"
+                )
+
     budget = BudgetGuard(max_budget_usd=max_budget_usd, ledger_path=out_dir / "budget_ledger.json")
     client = StatelessMultimodalClient(
         base_url=base_url,
@@ -125,10 +167,8 @@ async def run_ablation(
     budget_stopped = False
 
     jobs: list[tuple[dict[str, Any], str, str, pathlib.Path]] = []
-    for model in models:
-        for arm in arms:
-            if arm not in ARM_ROLES:
-                raise ValueError(f"Unsupported arm {arm!r}; expected one of {tuple(ARM_ROLES)}")
+    for model in dedup_models:
+        for arm in dedup_arms:
             tpath = trace_file_for(out_dir, model, arm)
             file_locks.setdefault(tpath, asyncio.Lock())
             done_ids = load_completed_task_ids(tpath, retry_truncated=retry_truncated)
@@ -211,6 +251,13 @@ async def run_ablation(
         async with file_locks[tpath]:
             append_trace_record(tpath, record)
         completed += 1
+        if res.get("budget_cap_reached"):
+            budget_stopped = True
+            stop_event.set()
+            errors.append(
+                f"Hard budget cap reached after {tid}/{model}/{arm}: "
+                f"spent=${budget.spent_usd:.6f}, cap=${budget.max_budget_usd:.2f}."
+            )
 
     await asyncio.gather(*(_worker(*job) for job in jobs))
     paths = generate_audit_workspace(out_dir, tasks, frames_manifest)

@@ -29,6 +29,7 @@ from validation import (
     classify_trace_role,
     has_evidence_citation,
     is_control_path,
+    is_valid_evidence_item,
     parse_media_ref,
     parse_ref_lines,
     parse_stage_json,
@@ -137,7 +138,25 @@ def _is_finite_num(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
-def _validate_input_observability(obs: Any, label: str) -> list[str]:
+def _normalize_resolution(res: Any) -> tuple[int, int] | None:
+    if isinstance(res, str):
+        m = re.fullmatch(r"(\d{2,5})x(\d{2,5})", res.strip(), re.I)
+        if m:
+            w, h = int(m.group(1)), int(m.group(2))
+            return (w, h) if w > 0 and h > 0 else None
+    elif isinstance(res, list) and len(res) == 2 and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in res):
+        return (int(res[0]), int(res[1]))
+    return None
+
+
+def _validate_input_observability(
+    obs: Any,
+    label: str,
+    *,
+    alignment: dict[str, Any] | None = None,
+    task_verdict: str | None = None,
+    task_category: str | None = None,
+) -> list[str]:
     errors: list[str] = []
     if not isinstance(obs, dict):
         return [f"{label}: `input_observability` must be a JSON object"]
@@ -176,10 +195,11 @@ def _validate_input_observability(obs: Any, label: str) -> list[str]:
     if sampled_fps is not None and (not _is_finite_num(sampled_fps) or float(sampled_fps) <= 0):
         errors.append(f"{label}: `sampled_fps` must be a positive finite number")
 
-    obs_status = obs.get("observability_status")
-    if obs_status is not None and str(obs_status).strip() not in VALID_OBSERVABILITY_STATUSES:
+    obs_status_raw = obs.get("observability_status")
+    obs_status = str(obs_status_raw).strip() if obs_status_raw is not None else None
+    if obs_status is not None and obs_status not in VALID_OBSERVABILITY_STATUSES:
         errors.append(
-            f"{label}: invalid `observability_status` {obs_status!r} "
+            f"{label}: invalid `observability_status` {obs_status_raw!r} "
             f"(expected one of {VALID_OBSERVABILITY_STATUSES})"
         )
 
@@ -196,6 +216,44 @@ def _validate_input_observability(obs: Any, label: str) -> list[str]:
             f"{label}: `evidence_in_sampled_input` is true but evidence_timestamp_sec "
             f"[{ev_start}, {ev_end}] lies outside sampled_frame_range_sec [{rng_start}, {rng_end}]"
         )
+
+    if obs_status == "missed_by_default_sampling" and in_sampled is True:
+        errors.append(
+            f"{label}: `observability_status` is 'missed_by_default_sampling' but `evidence_in_sampled_input` is true"
+        )
+    if (
+        obs_status == "requires_high_fps"
+        and _is_finite_num(min_fps)
+        and _is_finite_num(sampled_fps)
+        and float(min_fps) <= float(sampled_fps)
+    ):
+        errors.append(
+            f"{label}: `observability_status` is 'requires_high_fps' but min_fps_required ({min_fps}) <= sampled_fps ({sampled_fps})"
+        )
+
+    if isinstance(alignment, dict) and rng_start is not None and rng_end is not None:
+        ts = alignment.get("frame_timestamps_sec")
+        if isinstance(ts, list) and ts and all(_is_finite_num(x) for x in ts):
+            ts_min = min(float(x) for x in ts)
+            ts_max = max(float(x) for x in ts)
+            if abs(rng_start - ts_min) > 0.5 or abs(rng_end - ts_max) > 0.5:
+                errors.append(
+                    f"{label}: `sampled_frame_range_sec` [{rng_start}, {rng_end}] conflicts with "
+                    f"input_alignment.frame_timestamps_sec range [{ts_min}, {ts_max}]"
+                )
+
+    if task_verdict is not None:
+        if in_sampled is False and task_verdict == "Accepted":
+            errors.append(f"{label}: cannot be Accepted when evidence_in_sampled_input is false")
+        if obs_status == "missed_by_default_sampling" and task_verdict == "Accepted":
+            errors.append(f"{label}: cannot be Accepted when observability_status is missed_by_default_sampling")
+        if obs_status == "low_res_or_low_fps_unverified":
+            if task_verdict == "Accepted":
+                errors.append(f"{label}: cannot be Accepted when observability_status is low_res_or_low_fps_unverified")
+            if task_verdict == "Refused" and task_category == "C1":
+                errors.append(
+                    f"{label}: cannot be Refused/C1 when observability_status is low_res_or_low_fps_unverified"
+                )
     return errors
 
 
@@ -207,6 +265,7 @@ def _validate_input_alignment(align: Any, label: str) -> list[str]:
     if not _is_finite_num(dur) or float(dur) <= 0:
         errors.append(f"{label}: `input_alignment.video_duration_sec` must be a positive finite number")
     ts = align.get("frame_timestamps_sec")
+    top_ts_sig: tuple[float, ...] | None = None
     if not isinstance(ts, list) or not ts or not all(_is_finite_num(x) and float(x) >= 0 for x in ts):
         errors.append(f"{label}: `input_alignment.frame_timestamps_sec` must be a non-empty list of non-negative numbers")
     else:
@@ -215,12 +274,9 @@ def _validate_input_alignment(align: Any, label: str) -> list[str]:
             errors.append(f"{label}: `input_alignment.frame_timestamps_sec` must be monotonically non-decreasing")
         if _is_finite_num(dur) and float(dur) > 0 and max(floats) > float(dur) + 0.5:
             errors.append(f"{label}: `input_alignment.frame_timestamps_sec` exceeds video_duration_sec ({dur})")
-    res = align.get("resolution")
-    valid_res = (
-        (isinstance(res, str) and bool(re.fullmatch(r"\d{2,5}x\d{2,5}", res.strip(), re.I)))
-        or (isinstance(res, list) and len(res) == 2 and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in res))
-    )
-    if not valid_res:
+        top_ts_sig = tuple(round(x, 4) for x in floats)
+    top_res = _normalize_resolution(align.get("resolution"))
+    if top_res is None:
         errors.append(f"{label}: `input_alignment.resolution` must be 'WxH' or [W, H]")
     q = align.get("jpeg_quality")
     if q is not None and (not isinstance(q, int) or isinstance(q, bool) or not (1 <= q <= 100)):
@@ -233,17 +289,40 @@ def _validate_input_alignment(align: Any, label: str) -> list[str]:
         else:
             ref_sig = None
             ref_model = None
+            top_sig = (top_ts_sig, top_res, q) if (top_ts_sig is not None and top_res is not None) else None
             for mname, mcfg in sorted(models_map.items()):
                 if not isinstance(mcfg, dict):
                     errors.append(f"{label}: `input_alignment.models[{mname}]` must be an object")
                     continue
                 m_ts = mcfg.get("frame_timestamps_sec")
-                m_res = mcfg.get("resolution")
+                m_res = _normalize_resolution(mcfg.get("resolution"))
                 m_q = mcfg.get("jpeg_quality")
-                if not isinstance(m_ts, list) or not m_ts or m_res is None:
-                    errors.append(f"{label}: `input_alignment.models[{mname}]` missing `frame_timestamps_sec` or `resolution`")
+                valid_ts = isinstance(m_ts, list) and bool(m_ts) and all(_is_finite_num(x) and float(x) >= 0 for x in m_ts)
+                if not valid_ts:
+                    errors.append(
+                        f"{label}: `input_alignment.models[{mname}].frame_timestamps_sec` must be a non-empty list of non-negative numbers"
+                    )
+                if m_res is None:
+                    errors.append(f"{label}: `input_alignment.models[{mname}].resolution` must be 'WxH' or [W, H]")
+                elif top_res is not None and m_res != top_res:
+                    errors.append(
+                        f"{label}: `input_alignment.models[{mname}]` resolution mismatch ({m_res[0]}x{m_res[1]} != {top_res[0]}x{top_res[1]})"
+                    )
+                valid_q = m_q is None or (isinstance(m_q, int) and not isinstance(m_q, bool) and 1 <= m_q <= 100)
+                if not valid_q:
+                    errors.append(f"{label}: `input_alignment.models[{mname}].jpeg_quality` must be an integer in [1, 100]")
+                elif q is not None and m_q is not None and m_q != q:
+                    errors.append(
+                        f"{label}: `input_alignment.models[{mname}]` jpeg_quality mismatch ({m_q} != {q})"
+                    )
+                if not (valid_ts and m_res is not None and valid_q):
                     continue
-                sig = (tuple(round(float(x), 4) for x in m_ts if _is_finite_num(x)), str(m_res), m_q)
+                sig = (tuple(round(float(x), 4) for x in m_ts), m_res, m_q)
+                if top_sig is not None and sig != top_sig:
+                    errors.append(
+                        f"{label}: `input_alignment.models[{mname}]` differs from top-level `input_alignment` "
+                        f"(frame_timestamps_sec/resolution/jpeg_quality must match)"
+                    )
                 if ref_sig is None:
                     ref_sig = sig
                     ref_model = mname
@@ -284,7 +363,7 @@ def _validate_systemic_harness_findings(findings: Any) -> tuple[set[str], list[s
         ev = item.get("evidence")
         if isinstance(ev, str):
             ev = [ev]
-        if not isinstance(ev, list) or not ev or not has_evidence_citation(" ".join(str(x) for x in ev)):
+        if not isinstance(ev, list) or not ev or not any(is_valid_evidence_item(str(x)) for x in ev):
             errors.append(f"{label} ({fid or idx}) missing concrete file:line, media ref, or URL in `evidence`")
     return ids, errors
 
@@ -328,6 +407,13 @@ def _validate_group_impact(group_impact: Any, tasks: list[dict[str, Any]]) -> li
                 f"audit.json `group_impact.contaminated_groups` ({cg}) is smaller than groups containing Refused tasks ({refused_groups})"
             )
     return errors
+
+
+def _receipt_is_media(ref: str) -> bool:
+    try:
+        return parse_media_ref(ref) is not None
+    except ValueError:
+        return True
 
 
 def lint_audit_json(data: Any) -> list[str]:
@@ -396,6 +482,10 @@ def lint_audit_json(data: Any) -> list[str]:
                         errors.append(f"audit.json task `{tid}` invalid `intrinsic_verdict.category`: {iv_c!r}")
                     elif iv_v == "Accepted" and iv_c != "None":
                         errors.append(f"audit.json task `{tid}` Accepted `intrinsic_verdict` must have category 'None'")
+                    elif iv_v == "Refused" and iv_c not in ("C1", "C2", "C3", "C4", "C5"):
+                        errors.append(f"audit.json task `{tid}` Refused `intrinsic_verdict` must have category C1-C5 (got {iv_c!r})")
+                    elif iv_v == "Doubtful" and iv_c not in ("C1", "C2", "C3", "C4", "C5", "Unverified"):
+                        errors.append(f"audit.json task `{tid}` Doubtful `intrinsic_verdict` must have category C1-C5 or Unverified (got {iv_c!r})")
             else:
                 errors.append(f"audit.json task `{tid}` `intrinsic_verdict` must be a verdict string or object")
 
@@ -413,14 +503,14 @@ def lint_audit_json(data: Any) -> list[str]:
 
         if "input_observability" in t and t["input_observability"] is not None:
             obs = t["input_observability"]
-            errors.extend(_validate_input_observability(obs, f"audit.json task `{tid}`"))
-            if isinstance(obs, dict):
-                if obs.get("evidence_in_sampled_input") is False and v == "Accepted":
-                    errors.append(f"audit.json task `{tid}` cannot be Accepted when evidence_in_sampled_input is false")
-                if obs.get("observability_status") == "low_res_or_low_fps_unverified" and v == "Refused" and cat == "C1":
-                    errors.append(
-                        f"audit.json task `{tid}` cannot be Refused/C1 when observability_status is low_res_or_low_fps_unverified"
-                    )
+            errors.extend(
+                _validate_input_observability(
+                    obs,
+                    f"audit.json task `{tid}`",
+                    task_verdict=v,
+                    task_category=cat,
+                )
+            )
 
         if v == "Accepted":
             if scope_mode.lower() == "source-only":
@@ -445,8 +535,13 @@ def lint_audit_json(data: Any) -> list[str]:
                 errors.append(f"audit.json Accepted task `{tid}` has placeholder `execution_receipt`: {receipt!r}")
             elif not re.search(r"https?://|[A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]+|[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,6}\b", receipt):
                 errors.append(f"audit.json Accepted task `{tid}` `execution_receipt` must reference a concrete file path or URL (got {receipt!r})")
-            elif is_control_path(receipt):
-                errors.append(f"audit.json Accepted task `{tid}` `execution_receipt` cannot reference a control-arm trace: {receipt!r}")
+            else:
+                rec_parts = [p.strip() for p in re.split(r"(?<=\d) and (?=\S+/)", receipt)]
+                for part in rec_parts:
+                    if is_control_path(part):
+                        errors.append(f"audit.json Accepted task `{tid}` `execution_receipt` cannot reference a control-arm trace: {part!r}")
+                    if _receipt_is_media(part):
+                        errors.append(f"audit.json Accepted task `{tid}` `execution_receipt` cannot be a media file: {part!r}")
         elif v in ("Refused", "Doubtful"):
             if v == "Refused" and cat not in ("C1", "C2", "C3", "C4", "C5"):
                 errors.append(f"audit.json Refused task `{tid}` must have category C1-C5 (got {cat!r})")
@@ -465,8 +560,7 @@ def lint_audit_json(data: Any) -> list[str]:
             if not isinstance(ev, list):
                 errors.append(f"Invalid evidence list for {tid}")
                 continue
-            ev_blob = " ".join(str(x) for x in ev)
-            if not has_evidence_citation(ev_blob):
+            if not any(is_valid_evidence_item(str(x)) for x in ev):
                 errors.append(f"audit.json {v} task `{tid}` missing concrete file:line, media ref, or URL in `evidence`")
 
     errors.extend(_validate_group_impact(data.get("group_impact"), tasks))
@@ -691,6 +785,114 @@ def lint_report_against_audit_json(text: str, data: dict[str, Any]) -> list[str]
                 f"Verdict count mismatch for `{label}`: report says {rep_verdicts[label]}, "
                 f"audit.json has {expected_v[label]}"
             )
+
+    # Cross-check Two-Layer Verdict Breakdown (Intrinsic counts & systemic harness finding IDs)
+    harness_findings = [h for h in (data.get("systemic_harness_findings") or []) if isinstance(h, dict)]
+    expected_harness_ids = {str(h.get("id", "")).strip() for h in harness_findings if str(h.get("id", "")).strip()}
+
+    def _task_intrinsic_verdict(task_obj: dict[str, Any]) -> str | None:
+        iv = task_obj.get("intrinsic_verdict")
+        if isinstance(iv, str) and iv.strip():
+            return iv.strip()
+        if isinstance(iv, dict) and isinstance(iv.get("verdict"), str) and iv["verdict"].strip():
+            return iv["verdict"].strip()
+        return None
+
+    has_intrinsic = any(_task_intrinsic_verdict(t) is not None for t in tasks)
+    m_tl = re.search(r"^###\s+Two-Layer Verdict Breakdown.*?(?=^###\s+|\Z)", s1_raw, re.M | re.S)
+    if has_intrinsic or expected_harness_ids:
+        if not m_tl:
+            errors.append("Missing `### Two-Layer Verdict Breakdown` subsection in Section 1 for audit.json harness/intrinsic fields")
+        else:
+            tl_rows = _extract_table_rows(m_tl.group(0))
+            if has_intrinsic:
+                exp_intr = Counter(_task_intrinsic_verdict(t) or str(t.get("verdict", "")).strip() for t in tasks)
+                intr_row = next((r for r in tl_rows if len(r) >= 4 and _strip_md(r[0]).lower().startswith("intrinsic")), None)
+                if not intr_row:
+                    errors.append("Missing `Intrinsic Task Quality` row in Two-Layer Verdict Breakdown table")
+                else:
+                    for idx_c, label in enumerate(VALID_VERDICTS, 1):
+                        val_s = _strip_md(intr_row[idx_c])
+                        if not val_s.isdigit() or int(val_s) != exp_intr[label]:
+                            errors.append(
+                                f"Intrinsic verdict mismatch for `{label}`: report says {val_s!r}, audit.json has {exp_intr[label]}"
+                            )
+            if expected_harness_ids:
+                found_hids: set[str] = set()
+                in_harness_table = False
+                for r in tl_rows:
+                    if not r:
+                        continue
+                    c0 = _strip_md(r[0])
+                    if c0.lower() == "harness id":
+                        in_harness_table = True
+                        continue
+                    if c0.lower() == "verdict layer":
+                        in_harness_table = False
+                        continue
+                    if in_harness_table and c0:
+                        found_hids.add(c0)
+                for hid in sorted(expected_harness_ids - found_hids):
+                    errors.append(f"Systemic harness finding `{hid}` in audit.json is missing from report Section 1")
+                for hid in sorted(found_hids - expected_harness_ids):
+                    errors.append(f"Systemic harness finding `{hid}` in report Section 1 is not in audit.json")
+
+    # Cross-check Group-Level Non-Linear Amplification Impact in Section 3
+    gi_expected: dict[str, Any] | None = data.get("group_impact") if isinstance(data.get("group_impact"), dict) else None
+    if gi_expected is None:
+        task_groups: dict[str, list[dict[str, Any]]] = {}
+        for t in tasks:
+            gid = t.get("group_id")
+            if isinstance(gid, str) and gid.strip():
+                task_groups.setdefault(gid.strip(), []).append(t)
+        if task_groups:
+            tg = len(task_groups)
+            cg = sum(1 for gt in task_groups.values() if any(str(t.get("verdict", "")).strip() == "Refused" for t in gt))
+            tot_t = sum(len(gt) for gt in task_groups.values())
+            ref_t = sum(1 for gt in task_groups.values() for t in gt if str(t.get("verdict", "")).strip() == "Refused")
+            tr = (ref_t / tot_t) if tot_t else 0.0
+            gr = (cg / tg) if tg else 0.0
+            gi_expected = {
+                "total_groups": tg,
+                "contaminated_groups": cg,
+                "mean_worst_case_drop": round(gr, 4),
+                "amplification_factor": round(gr / tr, 2) if tr > 0 else 0.0,
+            }
+    if gi_expected is not None:
+        m_s3 = re.search(r"^##\s+3\.\s+Defect Distribution.*?(?=^##\s+4\.|\Z)", text, re.M | re.S)
+        s3_full = m_s3.group(0) if m_s3 else ""
+        m_gi = re.search(r"^###\s+Group-Level Non-Linear Amplification Impact.*?(?=^###\s+|\Z)", s3_full, re.M | re.S)
+        if not m_gi:
+            errors.append("Missing `### Group-Level Non-Linear Amplification Impact` subsection in Section 3 for grouped audit.json")
+        else:
+            gi_metrics: dict[str, str] = {}
+            for r in _extract_table_rows(m_gi.group(0)):
+                if len(r) >= 2:
+                    gi_metrics[_strip_md(r[0]).lower()] = _strip_md(r[1])
+            m_tg = re.match(r"^(\d+)\b", gi_metrics.get("total groups", ""))
+            if not m_tg or int(m_tg.group(1)) != int(gi_expected["total_groups"]):
+                errors.append(
+                    f"Group impact Total Groups mismatch: report says {gi_metrics.get('total groups')!r}, "
+                    f"expected {gi_expected['total_groups']}"
+                )
+            m_cg = re.match(r"^(\d+)\b", gi_metrics.get("contaminated groups", ""))
+            if not m_cg or int(m_cg.group(1)) != int(gi_expected["contaminated_groups"]):
+                errors.append(
+                    f"Group impact Contaminated Groups mismatch: report says {gi_metrics.get('contaminated groups')!r}, "
+                    f"expected {gi_expected['contaminated_groups']}"
+                )
+            m_drop = re.match(r"^([0-9]+(?:\.[0-9]+)?)\b", gi_metrics.get("mean worst-case drop", ""))
+            if not m_drop or abs(float(m_drop.group(1)) - float(gi_expected["mean_worst_case_drop"])) > 1e-3:
+                errors.append(
+                    f"Group impact Mean Worst-Case Drop mismatch: report says {gi_metrics.get('mean worst-case drop')!r}, "
+                    f"expected {gi_expected['mean_worst_case_drop']}"
+                )
+            m_amp = re.match(r"^([0-9]+(?:\.[0-9]+)?)x?$", gi_metrics.get("amplification factor", ""), re.I)
+            if not m_amp or abs(float(m_amp.group(1)) - float(gi_expected["amplification_factor"])) > 1e-2:
+                errors.append(
+                    f"Group impact Amplification Factor mismatch: report says {gi_metrics.get('amplification factor')!r}, "
+                    f"expected {gi_expected['amplification_factor']}x"
+                )
 
     # Cross-check per-task (task_id, verdict, category) parity for Refused and Doubtful in Section 5
     expected_map = {
@@ -1152,8 +1354,10 @@ def lint_run_facts(
 
     audit_by_id: dict[str, dict[str, Any]] = {}
     is_video_audit = False
+    scope_mode = ""
     if isinstance(audit, dict):
-        if str(audit.get("modality") or "").strip().lower() in ("video", "multimodal"):
+        scope_mode = str(audit.get("scope_mode") or "").strip().lower()
+        if str(audit.get("modality") or "").strip().lower() == "video":
             is_video_audit = True
         for t in audit.get("tasks") or []:
             if isinstance(t, dict) and isinstance(t.get("task_id"), str):
@@ -1177,21 +1381,7 @@ def lint_run_facts(
         if isinstance(entry, dict):
             has_obs = "input_observability" in entry and entry["input_observability"] is not None
             has_align = "input_alignment" in entry and entry["input_alignment"] is not None
-            if has_obs:
-                obs = entry["input_observability"]
-                errors.extend(_validate_input_observability(obs, f"run_facts.json `{tid}`"))
-                atask = audit_by_id.get(tid)
-                if atask and isinstance(obs, dict):
-                    av = str(atask.get("verdict") or "").strip()
-                    ac = str(atask.get("category") or "").strip()
-                    if obs.get("evidence_in_sampled_input") is False and av == "Accepted":
-                        errors.append(
-                            f"run_facts.json `{tid}`: evidence_in_sampled_input is false but audit.json verdict is Accepted"
-                        )
-                    if obs.get("observability_status") == "low_res_or_low_fps_unverified" and av == "Refused" and ac == "C1":
-                        errors.append(
-                            f"run_facts.json `{tid}`: observability_status is low_res_or_low_fps_unverified; cannot refuse as C1"
-                        )
+            eff_align = entry["input_alignment"] if has_align else global_alignment
             if has_align:
                 errors.extend(_validate_input_alignment(entry["input_alignment"], f"run_facts.json `{tid}`"))
             elif (has_obs or is_video_audit) and global_alignment is None:
@@ -1199,9 +1389,23 @@ def lint_run_facts(
                     f"run_facts.json `{tid}`: multimodal/video observability requires `input_alignment` metadata "
                     f"(frame_timestamps_sec, resolution, video_duration_sec)"
                 )
+            if has_obs:
+                obs = entry["input_observability"]
+                atask = audit_by_id.get(tid) or {}
+                av = str(atask.get("verdict") or "").strip() or None
+                ac = str(atask.get("category") or "").strip() or None
+                errors.extend(
+                    _validate_input_observability(
+                        obs,
+                        f"run_facts.json `{tid}`",
+                        alignment=eff_align if isinstance(eff_align, dict) else None,
+                        task_verdict=av,
+                        task_category=ac,
+                    )
+                )
         elif is_video_audit and global_alignment is None:
             errors.append(
-                f"run_facts.json `{tid}`: video/multimodal audit requires `input_alignment` metadata on task or `_meta`"
+                f"run_facts.json `{tid}`: video audit requires `input_alignment` metadata on task or `_meta`"
             )
 
         for idx, (ded, parent) in enumerate(pairs):
@@ -1217,12 +1421,17 @@ def lint_run_facts(
     for tid in sorted(required_ids):
         if tid not in run_facts:
             errors.append(f"run_facts.json missing required task with failing/zero-credit runs: `{tid}`")
-    if is_video_audit and global_alignment is None:
+    if is_video_audit and global_alignment is None and scope_mode != "source-only":
         for tid in sorted(scoped_ids):
-            if tid not in run_facts:
-                errors.append(
-                    f"run_facts.json missing `input_alignment` metadata for video/multimodal task: `{tid}`"
-                )
+            if tid in run_facts:
+                continue
+            atask = audit_by_id.get(tid) or {}
+            # In Mixed mode, Source-Only unrun tasks (Doubtful/Unverified not in required_ids) do not have video run frames
+            if scope_mode == "mixed" and tid not in required_ids and atask.get("verdict") != "Accepted":
+                continue
+            errors.append(
+                f"run_facts.json missing `input_alignment` metadata for video task: `{tid}`"
+            )
     return errors
 
 
@@ -1263,8 +1472,8 @@ def lint_inputs(audit_path, audit, candidates_path=None, ids_path=None, run_fact
     errors.extend(summary_errors)
     is_video_trace_backed = (
         isinstance(audit, dict)
-        and str(audit.get("modality") or "").strip().lower() in ("video", "multimodal")
-        and str(audit.get("scope_mode") or "").strip().lower() in ("trace-backed", "mixed")
+        and str(audit.get("modality") or "").strip().lower() == "video"
+        and str(audit.get("scope_mode") or "").strip().lower() == "trace-backed"
     )
     if isinstance(audit, dict) and isinstance(audit.get("tasks"), list):
         for t in audit["tasks"]:
@@ -1283,7 +1492,7 @@ def lint_inputs(audit_path, audit, candidates_path=None, ids_path=None, run_fact
         missing = ", ".join(sorted(required_rf))
         errors.append(f"Missing run_facts.json beside audit.json for tasks with failing/zero-credit runs: {missing}")
     elif is_video_trace_backed:
-        errors.append("Missing run_facts.json beside audit.json for video/multimodal trace-backed audit (required for input_alignment metadata)")
+        errors.append("Missing run_facts.json beside audit.json for video trace-backed audit (required for input_alignment metadata)")
     return errors
 
 

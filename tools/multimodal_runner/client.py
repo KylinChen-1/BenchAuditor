@@ -11,7 +11,12 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .budget import BudgetGuard, assert_model_allowed
+from .budget import (
+    BudgetGuard,
+    assert_model_allowed,
+    assert_sandbox_model,
+    estimate_call_usd,
+)
 from .parser import extract_raw_channels
 
 SYSTEM_PROMPT = (
@@ -19,6 +24,27 @@ SYSTEM_PROMPT = (
     "Do not guess external facts not present in the input. "
     "End your response with a single line formatted exactly as: Final Answer: <LETTER>"
 )
+
+_RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504, 520, 522, 524}
+
+
+class _NonRetryableAPIError(RuntimeError):
+    """Raised on 4xx client/auth/model errors that must fail fast without retrying."""
+
+
+class _RetryableAPIError(RuntimeError):
+    """Raised on transient upstream/HTTP-200 error payloads or empty choices."""
+
+
+def _mime_for_image(path: pathlib.Path) -> str:
+    ext = path.suffix.lower()
+    if ext == ".png":
+        return "image/png"
+    if ext == ".webp":
+        return "image/webp"
+    if ext == ".gif":
+        return "image/gif"
+    return "image/jpeg"
 
 
 def build_sandbox_messages(
@@ -38,16 +64,21 @@ def build_sandbox_messages(
     elif arm == "subtitle_only":
         sub = (subtitle_text or "").strip() or "[No subtitles available for this video]"
         text_parts.append(f"Video Subtitles:\n{sub}")
-    elif arm == "frames_only":
+    elif arm in ("frames_only", "frames_with_sub"):
+        if not frame_paths:
+            raise ValueError(
+                f"Arm {arm!r} requires non-empty frame_paths (refusing to silently degrade to 0-frame blind text)"
+            )
+        if frame_timestamps_sec is not None and len(frame_timestamps_sec) != len(frame_paths):
+            raise ValueError(
+                f"frame_timestamps_sec length ({len(frame_timestamps_sec)}) != frame_paths length ({len(frame_paths)})"
+            )
         if frame_timestamps_sec:
             ts_str = ", ".join(f"{t:.2f}s" for t in frame_timestamps_sec)
             text_parts.append(f"Sampled video frames in chronological order at timestamps: [{ts_str}].")
-    elif arm == "frames_with_sub":
-        if frame_timestamps_sec:
-            ts_str = ", ".join(f"{t:.2f}s" for t in frame_timestamps_sec)
-            text_parts.append(f"Sampled video frames in chronological order at timestamps: [{ts_str}].")
-        sub = (subtitle_text or "").strip() or "[No subtitles available for this video]"
-        text_parts.append(f"Video Subtitles:\n{sub}")
+        if arm == "frames_with_sub":
+            sub = (subtitle_text or "").strip() or "[No subtitles available for this video]"
+            text_parts.append(f"Video Subtitles:\n{sub}")
     else:
         raise ValueError(f"Unsupported ablation arm: {arm!r}")
 
@@ -56,14 +87,19 @@ def build_sandbox_messages(
     prompt_text = "\n\n".join(text_parts)
 
     user_content: Any
-    if arm in ("frames_only", "frames_with_sub") and frame_paths:
+    if arm in ("frames_only", "frames_with_sub"):
+        assert frame_paths is not None
         blocks: list[dict[str, Any]] = []
         for fpath in frame_paths:
-            raw = pathlib.Path(fpath).read_bytes()
+            p = pathlib.Path(fpath)
+            if not p.is_file() or p.stat().st_size == 0:
+                raise FileNotFoundError(f"Missing or empty aligned frame file for arm {arm!r}: {p}")
+            raw = p.read_bytes()
             b64 = base64.b64encode(raw).decode("ascii")
+            mime = _mime_for_image(p)
             blocks.append({
                 "type": "image_url",
-                "image_url": {"url": f"data:image/jpeg;base64,{b64}", "detail": "high"},
+                "image_url": {"url": f"data:{mime};base64,{b64}", "detail": "high"},
             })
         blocks.append({"type": "text", "text": prompt_text})
         user_content = blocks
@@ -84,6 +120,7 @@ def build_sandbox_payload(
     temperature: float = 0.0,
 ) -> dict[str, Any]:
     """Build a strictly stateless payload with zero tools, zero search plugins, zero filesystem hooks."""
+    assert_sandbox_model(model)
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -107,6 +144,33 @@ def _post_json_sync(
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         return json.loads(raw)
+
+
+def _validate_api_response(resp: Any) -> dict[str, Any]:
+    """Detect HTTP-200 error payloads and missing choices so failures are retried or surfaced, never silently graded."""
+    if not isinstance(resp, dict):
+        raise _RetryableAPIError(f"Expected JSON object from API, got {type(resp).__name__}")
+    err = resp.get("error")
+    if err:
+        code_val = None
+        if isinstance(err, dict):
+            raw_code = err.get("code")
+            try:
+                if raw_code is not None and not isinstance(raw_code, bool):
+                    code_val = int(raw_code)
+            except (TypeError, ValueError):
+                code_val = None
+            msg = str(err.get("message") or err)[:400]
+        else:
+            msg = str(err)[:400]
+        detail = f"API error payload (code={code_val}): {msg}"
+        if code_val is not None and 400 <= code_val < 500 and code_val not in _RETRYABLE_STATUS_CODES:
+            raise _NonRetryableAPIError(detail)
+        raise _RetryableAPIError(detail)
+    choices = resp.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise _RetryableAPIError(f"API response missing valid `choices`: {str(resp)[:240]}")
+    return resp
 
 
 class StatelessMultimodalClient:
@@ -144,13 +208,13 @@ class StatelessMultimodalClient:
         semaphore: asyncio.Semaphore | None = None,
     ) -> dict[str, Any]:
         assert_model_allowed(model, self.base_url, allow_expensive=self.allow_expensive)
-        self.budget.check_before_call()
         payload = build_sandbox_payload(
             model=model,
             messages=messages,
             max_tokens=max_tokens,
             temperature=temperature,
         )
+        est_usd = estimate_call_usd(model, messages, max_tokens=max_tokens)
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -161,32 +225,38 @@ class StatelessMultimodalClient:
         async def _run_once() -> dict[str, Any]:
             last_err: Exception | None = None
             for attempt in range(self.max_retries + 1):
-                self.budget.check_before_call()
+                res_id: int | None = self.budget.reserve(est_usd)
                 t0 = time.monotonic()
                 try:
-                    resp = await asyncio.to_thread(
+                    raw_resp = await asyncio.to_thread(
                         _post_json_sync,
                         self.endpoint,
                         headers,
                         payload,
                         self.timeout_sec,
                     )
+                    resp = _validate_api_response(raw_resp)
                     latency = round(time.monotonic() - t0, 3)
                     raw_content, raw_reasoning = extract_raw_channels(resp)
-                    usage = resp.get("usage") or {}
-                    p_tok = int(usage.get("prompt_tokens") or 0)
-                    c_tok = int(usage.get("completion_tokens") or 0)
+                    usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
+                    p_tok = int(usage.get("prompt_tokens") or 0) if not isinstance(usage.get("prompt_tokens"), bool) else 0
+                    c_tok = int(usage.get("completion_tokens") or 0) if not isinstance(usage.get("completion_tokens"), bool) else 0
                     rep_cost = usage.get("cost")
-                    cost_usd = self.budget.record(
+                    rep_cost_clean = (
+                        float(rep_cost)
+                        if isinstance(rep_cost, (int, float)) and not isinstance(rep_cost, bool)
+                        else None
+                    )
+                    cost_usd, cap_reached = self.budget.settle(
+                        res_id,
                         model,
                         p_tok,
                         c_tok,
-                        reported_cost=float(rep_cost) if isinstance(rep_cost, (int, float)) else None,
+                        reported_cost=rep_cost_clean,
                     )
-                    finish_reason = None
-                    choices = resp.get("choices") or []
-                    if choices and isinstance(choices[0], dict):
-                        finish_reason = choices[0].get("finish_reason")
+                    res_id = None
+                    choices = resp["choices"]
+                    finish_reason = choices[0].get("finish_reason")
                     return {
                         "raw_content": raw_content,
                         "raw_reasoning": raw_reasoning,
@@ -195,27 +265,36 @@ class StatelessMultimodalClient:
                             "prompt_tokens": p_tok,
                             "completion_tokens": c_tok,
                             "total_tokens": int(usage.get("total_tokens") or (p_tok + c_tok)),
-                            "reported_cost_usd": rep_cost,
+                            "reported_cost_usd": rep_cost_clean,
                         },
                         "cost_usd": round(cost_usd, 8),
                         "latency_sec": latency,
+                        "budget_cap_reached": cap_reached,
                     }
+                except _NonRetryableAPIError:
+                    self.budget.release(res_id)
+                    raise
                 except urllib.error.HTTPError as exc:
+                    self.budget.release(res_id)
                     err_body = ""
                     try:
                         err_body = exc.read().decode("utf-8", errors="replace")[:400]
                     except Exception:
                         pass
                     last_err = RuntimeError(f"HTTP {exc.code}: {err_body}")
-                    if exc.code in (429, 500, 502, 503, 504) and attempt < self.max_retries:
+                    if exc.code in _RETRYABLE_STATUS_CODES and attempt < self.max_retries:
                         await asyncio.sleep(min(15.0, 1.5 * (2 ** attempt)))
                         continue
                     raise last_err from exc
-                except (urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+                except (_RetryableAPIError, urllib.error.URLError, TimeoutError, ValueError, OSError) as exc:
+                    self.budget.release(res_id)
                     last_err = exc
                     if attempt < self.max_retries:
                         await asyncio.sleep(min(10.0, 1.5 * (2 ** attempt)))
                         continue
+                    raise
+                except BaseException:
+                    self.budget.release(res_id)
                     raise
             assert last_err is not None
             raise last_err

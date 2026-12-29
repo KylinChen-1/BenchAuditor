@@ -592,7 +592,8 @@ def scan_harbor_tree(root: pathlib.Path, threshold: float | None = None, full_sc
 
         model_tag = _resolve_trial_model(rec, data, child_recs, task_id)
         receipt = str(path.relative_to(root))
-        role, role_conflict = classify_trace_role(data, receipt)
+        role_probe_path = f"{root.name}/{receipt.replace(chr(92), '/')}"
+        role, role_conflict = classify_trace_role(data, role_probe_path)
         if role_conflict:
             conflicts.append(role_conflict)
         arm = extract_trace_arm(data) or ("control" if role == "control" else "official")
@@ -603,14 +604,14 @@ def scan_harbor_tree(root: pathlib.Path, threshold: float | None = None, full_sc
             row["arm"] = arm
             _record_trial(control_tasks[task_id], model_tag, score, flag, threshold, conflicts, receipt, full_score)
             control_artifact_dossier.append(row)
-            _record_arm_stat(arm_stats, task_arm_stats, task_id, arm, "control", score, row["passed"])
+            _record_arm_stat(arm_stats, task_arm_stats, task_id, arm, "control", score, row["passed"], full_score=full_score)
         else:
             if extract_trace_arm(data):
                 row["role"] = "official"
                 row["arm"] = arm
             _record_trial(tasks[task_id], model_tag, score, flag, threshold, conflicts, receipt, full_score)
             artifact_dossier.append(row)
-            _record_arm_stat(arm_stats, task_arm_stats, task_id, arm, "official", score, row["passed"])
+            _record_arm_stat(arm_stats, task_arm_stats, task_id, arm, "official", score, row["passed"], full_score=full_score)
 
             for t in tests:
                 name = str(t.get("name", "unknown"))
@@ -657,7 +658,10 @@ def _record_arm_stat(
     role: str,
     reward: float | None,
     passed: bool | None,
+    full_score: float | None = None,
 ) -> None:
+    if passed is None and reward is not None and full_score is not None:
+        passed = reward >= full_score - 1e-9
     key = (arm, role)
     for bucket in (arm_stats[key], task_arm_stats[task_id][key]):
         bucket["trials"] += 1
@@ -781,10 +785,13 @@ def _scan_jsonl_into(
     conflicts: list[str],
     threshold: float | None,
     full_score: float | None,
+    *,
+    role_probe_path: str | None = None,
 ) -> tuple[int, int, list[str]]:
     first_keys: list[str] = []
     non_empty_lines = 0
     dropped = 0
+    probe_ref = role_probe_path or display_ref
     with path.open(encoding="utf-8-sig", errors="ignore") as fh:
         for lineno, line in enumerate(fh, 1):
             line = line.strip()
@@ -819,7 +826,7 @@ def _scan_jsonl_into(
                 flag_info = explicit_pass_flag(row)
                 if flag_info is not None:
                     pass_val = flag_info[1]
-            role, role_conflict = classify_trace_role(row, display_ref)
+            role, role_conflict = classify_trace_role(row, probe_ref)
             if role_conflict:
                 conflicts.append(f"{display_ref}:{lineno}: {role_conflict}")
             explicit_arm = extract_trace_arm(row)
@@ -835,7 +842,7 @@ def _scan_jsonl_into(
                     control_dossier.append(drow)
                 else:
                     dossier.append(drow)
-                _record_arm_stat(arm_stats, task_arm_stats, task_id, arm, role, reward_val, drow["passed"])
+                _record_arm_stat(arm_stats, task_arm_stats, task_id, arm, role, reward_val, drow["passed"], full_score=full_score)
             else:
                 dropped += 1
                 parse_errors.append(f"{display_ref}:{lineno}: missing reward/passed/success field")
@@ -852,9 +859,11 @@ def scan_jsonl(path: pathlib.Path, threshold: float | None = None, full_score: f
     parse_errors: list[str] = []
     conflicts: list[str] = []
 
+    probe_ref = f"{path.parent.name}/{path.name}" if path.parent.name else path.name
     non_empty_lines, dropped, first_keys = _scan_jsonl_into(
         path, path.name, tasks, control_tasks, dossier, control_dossier,
         arm_stats, task_arm_stats, parse_errors, conflicts, threshold, full_score,
+        role_probe_path=probe_ref,
     )
 
     warnings: list[str] = []
@@ -871,21 +880,62 @@ def scan_jsonl(path: pathlib.Path, threshold: float | None = None, full_score: f
     return res
 
 
+NON_TRACE_MEDIA_DIRS = frozenset((
+    "subtitles", "subtitle", "videos", "video", "frames", "hd_judge_frames", "images", "audio", "media",
+))
+TRACE_SUBDIR_NAMES = frozenset(("official_traces", "control_traces", "controls", "control", "traces"))
+
+
+def _looks_like_trace_jsonl(path: pathlib.Path, sample_lines: int = 8) -> bool:
+    """Return True if a JSONL file appears to contain scored trial records (or is empty/broken in a trace dir)."""
+    checked = 0
+    try:
+        with path.open(encoding="utf-8-sig", errors="ignore") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                checked += 1
+                try:
+                    row = json.loads(s)
+                except ValueError:
+                    # Keep malformed files inside trace scanning so genuine parse errors are surfaced
+                    return True
+                if isinstance(row, dict):
+                    has_tid = bool(
+                        _extract_receipt_task_id(row)
+                        or (str(row["id"]).strip() if row.get("id") not in (None, "") else "")
+                    )
+                    has_sig = (
+                        any(k in row and row[k] not in (None, "") for k in (*REWARD_COL_ALIASES, *PASS_FLAG_KEYS))
+                        or _score(row) is not None
+                        or explicit_pass_flag(row) is not None
+                    )
+                    if has_tid and has_sig:
+                        return True
+                if checked >= sample_lines:
+                    break
+    except OSError:
+        return False
+    return checked == 0
+
+
 def _discover_jsonl_files(root: pathlib.Path, allowed, warnings: list[str]) -> list[pathlib.Path]:
     pending = deque([root])
-    seen: set[pathlib.Path] = set()
-    found: set[pathlib.Path] = set()
+    seen_dirs: set[pathlib.Path] = set()
+    real_files: dict[pathlib.Path, pathlib.Path] = {}
     skipped = 0
+    dup_links = 0
     while pending:
         folder = pending.pop()
         try:
             real = folder.resolve(strict=True)
-            if real in seen:
+            if real in seen_dirs:
                 continue
             if not any(real.is_relative_to(p) for p in allowed):
                 skipped += 1
                 continue
-            seen.add(real)
+            seen_dirs.add(real)
             entries = sorted(folder.iterdir(), reverse=True)
         except (OSError, RuntimeError):
             skipped += 1
@@ -901,9 +951,18 @@ def _discover_jsonl_files(root: pathlib.Path, allowed, warnings: list[str]) -> l
                 if path.is_dir():
                     if _is_bundled_benchauditor_examples(path):
                         continue
+                    if path.name.lower() in NON_TRACE_MEDIA_DIRS:
+                        continue
                     (pending.appendleft if link else pending.append)(path)
                 elif path.is_file() and path.suffix.lower() == ".jsonl":
-                    found.add(path)
+                    rfile = path.resolve(strict=True)
+                    if rfile in real_files:
+                        # Prefer real non-symlink path over symlink alias
+                        if real_files[rfile].is_symlink() and not link:
+                            real_files[rfile] = path
+                        dup_links += 1
+                    else:
+                        real_files[rfile] = path
             except (OSError, RuntimeError):
                 skipped += 1
     if skipped:
@@ -911,7 +970,9 @@ def _discover_jsonl_files(root: pathlib.Path, allowed, warnings: list[str]) -> l
             f"Skipped {skipped} inaccessible paths or untrusted symlinks. "
             "Use --allow-link-root only for a trusted archive."
         )
-    return sorted(found)
+    if dup_links:
+        warnings.append(f"Deduplicated {dup_links} symlinked duplicate .jsonl trace alias(es).")
+    return sorted(real_files.values())
 
 
 def scan_jsonl_dir(
@@ -934,23 +995,36 @@ def scan_jsonl_dir(
     total_dropped = 0
     total_lines = 0
     scanned_files: list[str] = []
+    skipped_non_trace: list[str] = []
 
     allowed = trusted_dirs((root, *link_roots))
     jsonl_files = _discover_jsonl_files(root, allowed, warnings)
     for jf in jsonl_files:
         rel_ref = jf.relative_to(root).as_posix()
+        rel_parts = [p.lower() for p in jf.relative_to(root).parts[:-1]]
+        in_trace_dir = any(p in TRACE_SUBDIR_NAMES for p in rel_parts) or root.name.lower() in TRACE_SUBDIR_NAMES
+        if not in_trace_dir and not _looks_like_trace_jsonl(jf):
+            skipped_non_trace.append(rel_ref)
+            continue
         scanned_files.append(rel_ref)
+        probe_ref = f"{root.name}/{rel_ref}"
         n_lines, dropped, _ = _scan_jsonl_into(
             jf, rel_ref, tasks, control_tasks, dossier, control_dossier,
             arm_stats, task_arm_stats, parse_errors, conflicts, threshold, full_score,
+            role_probe_path=probe_ref,
         )
         total_lines += n_lines
         total_dropped += dropped
 
+    if skipped_non_trace:
+        warnings.append(
+            f"Skipped {len(skipped_non_trace)} non-trace .jsonl file(s) without task/score keys: "
+            + ", ".join(skipped_non_trace[:5])
+        )
     if not jsonl_files:
         warnings.append(f"No .jsonl files found under {root}.")
     elif total_lines > 0 and not tasks and not control_tasks:
-        warnings.append(f"Parsed {total_lines} JSONL lines across {len(jsonl_files)} file(s) under {root} but matched 0 trials.")
+        warnings.append(f"Parsed {total_lines} JSONL lines across {len(scanned_files)} file(s) under {root} but matched 0 trials.")
 
     res = _finalize("jsonl_dir", tasks, threshold, warnings, full_score, parse_errors=parse_errors, conflicts=conflicts, dropped=total_dropped)
     res["scanned_jsonl_files"] = scanned_files
@@ -967,11 +1041,15 @@ def scan_csv(
     full_score: float | None = None,
 ) -> dict[str, Any]:
     tasks: dict[str, dict[str, Any]] = defaultdict(_new_entry)
+    control_tasks: dict[str, dict[str, Any]] = defaultdict(_new_entry)
     warnings: list[str] = []
     parse_errors: list[str] = []
     conflicts: list[str] = []
     ignored_cols: list[str] = []
-    dossier = []
+    dossier: list[dict[str, Any]] = []
+    control_dossier: list[dict[str, Any]] = []
+    arm_stats: dict[tuple[str, str], dict[str, Any]] = defaultdict(_new_arm_stat)
+    task_arm_stats: dict[str, dict[tuple[str, str], dict[str, Any]]] = defaultdict(lambda: defaultdict(_new_arm_stat))
     dropped = 0
 
     raise_csv_field_limit()
@@ -1022,6 +1100,7 @@ def scan_csv(
                 continue
             model_cols.append(c)
 
+    probe_ref = f"{path.parent.name}/{path.name}" if path.parent.name else path.name
     for idx, row in records:
         if not task_col:
             continue
@@ -1032,12 +1111,27 @@ def scan_csv(
             parse_errors.append(f"{path.name}:{idx}: missing task_id value")
             continue
         if is_long_form:
+            norm_row = {k.lower().strip(): v for k, v in row.items() if k is not None}
             model = str(row.get(model_col, "unknown")).strip() if model_col else "unknown"
             r_val = _to_float(row.get(reward_col)) if reward_col else None
             p_val = _to_bool(row.get(pass_col)) if pass_col else None
-            ok = _record_trial(tasks[task_id], model, r_val, p_val, threshold, conflicts, f"{path.name}:{idx} ({task_id})", full_score)
+            role, role_conflict = classify_trace_role(norm_row, probe_ref)
+            if role_conflict:
+                conflicts.append(f"{path.name}:{idx}: {role_conflict}")
+            explicit_arm = extract_trace_arm(norm_row)
+            arm = explicit_arm or ("control" if role == "control" else "official")
+            target_tasks = control_tasks if role == "control" else tasks
+            ok = _record_trial(target_tasks[task_id], model, r_val, p_val, threshold, conflicts, f"{path.name}:{idx} ({task_id})", full_score)
             if ok:
-                dossier.append(_dossier(task_id, model, f"{path.name}:{idx}", r_val, p_val, threshold, row))
+                drow = _dossier(task_id, model, f"{path.name}:{idx}", r_val, p_val, threshold, norm_row)
+                if role == "control" or explicit_arm or "role" in norm_row or "trace_role" in norm_row:
+                    drow["role"] = role
+                    drow["arm"] = arm
+                if role == "control":
+                    control_dossier.append(drow)
+                else:
+                    dossier.append(drow)
+                _record_arm_stat(arm_stats, task_arm_stats, task_id, arm, role, r_val, drow["passed"], full_score=full_score)
             if not ok:
                 dropped += 1
                 parse_errors.append(f"{path.name}:{idx}: missing reward/passed value for `{task_id}`")
@@ -1062,6 +1156,8 @@ def scan_csv(
     res["artifact_dossier"] = dossier
     if ignored_cols:
         res["ignored_csv_columns"] = ignored_cols
+    if control_tasks or any(role == "control" or arm != "official" for arm, role in arm_stats):
+        _attach_control_and_ablation(res, control_tasks, control_dossier, arm_stats, task_arm_stats, threshold, full_score)
     return res
 
 
@@ -1204,17 +1300,24 @@ def main(argv: list[str] | None = None) -> int:
     if p.is_dir():
         try:
             allowed_preview = trusted_dirs((p, *args.allow_link_root))
-            harbor_names = {"reward.json", "grade.json", "reward.txt", "result.txt", "ctrf.json", *GENERIC_RECEIPT_NAMES}
-            preview_warnings: list[str] = []
-            harbor_files = _run_files(p, harbor_names, allowed_preview, preview_warnings)
             jsonl_files = _discover_jsonl_files(p, allowed_preview, [])
-            non_artifact_jsonl = [jf for jf in jsonl_files if jf.name not in TRACE_FILES]
-            if non_artifact_jsonl and not harbor_files:
+            has_multimodal_trace_dirs = any(
+                any(part.lower() in ("official_traces", "control_traces") for part in jf.relative_to(p).parts[:-1])
+                for jf in jsonl_files
+            )
+            if has_multimodal_trace_dirs:
                 result = scan_jsonl_dir(p, threshold=args.pass_threshold, full_score=args.full_score,
                                         link_roots=args.allow_link_root)
             else:
-                result = scan_harbor_tree(p, threshold=args.pass_threshold, full_score=args.full_score,
-                                          link_roots=args.allow_link_root, expected_ids=expected_ids)
+                harbor_res = scan_harbor_tree(p, threshold=args.pass_threshold, full_score=args.full_score,
+                                              link_roots=args.allow_link_root, expected_ids=expected_ids)
+                scored_harbor = harbor_res["total_trials"] + harbor_res.get("control_total_trials", 0)
+                trace_jsonls = [jf for jf in jsonl_files if _looks_like_trace_jsonl(jf)]
+                if scored_harbor == 0 and trace_jsonls:
+                    result = scan_jsonl_dir(p, threshold=args.pass_threshold, full_score=args.full_score,
+                                            link_roots=args.allow_link_root)
+                else:
+                    result = harbor_res
         except (OSError, RuntimeError, ValueError) as exc:
             parser.error(str(exc))
     elif p.suffix.lower() == ".jsonl":

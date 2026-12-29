@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
+import tempfile
 from typing import Any
 
 ARM_ROLES: dict[str, str] = {
@@ -13,6 +15,23 @@ ARM_ROLES: dict[str, str] = {
     "frames_only": "official",
     "frames_with_sub": "official",
 }
+
+
+def _write_text_atomic(path: pathlib.Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def slugify_model(model: str) -> str:
@@ -29,7 +48,7 @@ def load_completed_task_ids(jsonl_path: pathlib.Path, *, retry_truncated: bool =
     done: set[str] = set()
     if not jsonl_path.is_file():
         return done
-    kept_lines: list[str] = []
+    kept_by_tid: dict[str, str] = {}
     pruned = False
     with jsonl_path.open("r", encoding="utf-8") as fh:
         for line in fh:
@@ -39,8 +58,10 @@ def load_completed_task_ids(jsonl_path: pathlib.Path, *, retry_truncated: bool =
             try:
                 row = json.loads(s)
             except ValueError:
+                pruned = True
                 continue
-            if not isinstance(row, dict) or not isinstance(row.get("task_id"), str):
+            if not isinstance(row, dict) or not isinstance(row.get("task_id"), str) or not row["task_id"].strip():
+                pruned = True
                 continue
             if row.get("error"):
                 pruned = True
@@ -49,10 +70,14 @@ def load_completed_task_ids(jsonl_path: pathlib.Path, *, retry_truncated: bool =
             if retry_truncated and is_trunc:
                 pruned = True
                 continue
-            done.add(row["task_id"])
-            kept_lines.append(s)
-    if retry_truncated and pruned:
-        jsonl_path.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
+            tid = row["task_id"].strip()
+            if tid in kept_by_tid:
+                pruned = True
+            kept_by_tid[tid] = s
+            done.add(tid)
+    if pruned:
+        kept_lines = list(kept_by_tid.values())
+        _write_text_atomic(jsonl_path, "\n".join(kept_lines) + ("\n" if kept_lines else ""))
     return done
 
 
@@ -60,6 +85,7 @@ def append_trace_record(jsonl_path: pathlib.Path, record: dict[str, Any]) -> Non
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     with jsonl_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        fh.flush()
 
 
 def build_run_facts_skeleton(
@@ -84,17 +110,24 @@ def build_run_facts_skeleton(
                         row = json.loads(s)
                     except ValueError:
                         continue
-                    if not isinstance(row, dict) or not isinstance(row.get("task_id"), str):
+                    if not isinstance(row, dict) or not isinstance(row.get("task_id"), str) or row.get("error"):
                         continue
-                    tid = row["task_id"]
+                    tid = row["task_id"].strip()
                     mname = str(row.get("model") or "unknown")
+                    arm_name = str(row.get("arm") or "official")
                     align = row.get("input_alignment")
                     if isinstance(align, dict):
-                        models_by_task.setdefault(tid, {})[mname] = {
+                        align_entry = {
                             "frame_timestamps_sec": align.get("frame_timestamps_sec"),
                             "resolution": align.get("resolution"),
                             "jpeg_quality": align.get("jpeg_quality"),
                         }
+                        task_models = models_by_task.setdefault(tid, {})
+                        if mname not in task_models:
+                            task_models[mname] = align_entry
+                        elif task_models[mname] != align_entry:
+                            # Preserve cross-arm alignment divergence so lint_report surfaces it
+                            task_models[f"{mname}__{arm_name}"] = align_entry
                     if row.get("passed") is False:
                         failing_by_task.setdefault(tid, []).append((f"{rel}:{lineno}", row))
 
@@ -152,6 +185,37 @@ def build_run_facts_skeleton(
     return run_facts
 
 
+def _merge_preserved_run_facts(
+    existing: dict[str, Any],
+    fresh: dict[str, Any],
+) -> dict[str, Any]:
+    """Preserve Judge-curated input_observability and extra task fields when regenerating run_facts.json."""
+    merged = dict(fresh)
+    for tid, fresh_entry in fresh.items():
+        if tid == "_meta" or not isinstance(fresh_entry, dict):
+            continue
+        old_entry = existing.get(tid)
+        if not isinstance(old_entry, dict):
+            continue
+        entry = dict(fresh_entry)
+        # Preserve any extra custom keys from previous run_facts entry
+        for k, v in old_entry.items():
+            if k not in ("input_alignment", "input_observability", "deductions"):
+                entry[k] = v
+        old_obs = old_entry.get("input_observability")
+        if isinstance(old_obs, dict):
+            merged_obs = dict(fresh_entry.get("input_observability") or {})
+            for k, v in old_obs.items():
+                if k in ("sampled_frame_range_sec", "sampled_fps"):
+                    if merged_obs.get(k) in (None, [0.0, 0.0]):
+                        merged_obs[k] = v
+                else:
+                    merged_obs[k] = v
+            entry["input_observability"] = merged_obs
+        merged[tid] = entry
+    return merged
+
+
 def generate_audit_workspace(
     workspace: pathlib.Path,
     tasks: list[dict[str, Any]],
@@ -164,17 +228,24 @@ def generate_audit_workspace(
 
     task_ids = [str(t["task_id"]).strip() for t in tasks]
     task_ids_path = workspace / "task_ids.json"
-    task_ids_path.write_text(json.dumps(task_ids, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_text_atomic(task_ids_path, json.dumps(task_ids, indent=2, ensure_ascii=False) + "\n")
 
     tasks_manifest_path = workspace / "tasks_manifest.json"
-    tasks_manifest_path.write_text(json.dumps(tasks, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_text_atomic(tasks_manifest_path, json.dumps(tasks, indent=2, ensure_ascii=False) + "\n")
 
     frames_manifest_path = workspace / "frames_manifest.json"
-    frames_manifest_path.write_text(json.dumps(frames_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _write_text_atomic(frames_manifest_path, json.dumps(frames_manifest, indent=2, ensure_ascii=False) + "\n")
 
     run_facts = build_run_facts_skeleton(workspace, tasks, frames_manifest)
     run_facts_path = workspace / "run_facts.json"
-    run_facts_path.write_text(json.dumps(run_facts, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if run_facts_path.is_file():
+        try:
+            existing_rf = json.loads(run_facts_path.read_text(encoding="utf-8"))
+            if isinstance(existing_rf, dict):
+                run_facts = _merge_preserved_run_facts(existing_rf, run_facts)
+        except (OSError, ValueError):
+            pass
+    _write_text_atomic(run_facts_path, json.dumps(run_facts, indent=2, ensure_ascii=False) + "\n")
 
     return {
         "task_ids": task_ids_path,
